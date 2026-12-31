@@ -1,0 +1,127 @@
+name: Build
+
+# Every push builds, tests and renders one frame on each system; a `v*` tag also publishes a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.28
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, blood: windows-x86_64.zip }
+          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz }
+          - { os: macos-15, blood: macos-arm64.tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          base=https://github.com/anomalyco/blood/releases/download/v$BLOOD
+          file=blood-$BLOOD-${{ matrix.blood }}
+          mkdir -p "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSLO --retry 3 "$base/$file"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" | grep " .*$file" > sum
+          if command -v sha256sum >/dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
+          case "$file" in *.zip) unzip -q "$file" ;; *) tar -xzf "$file" ;; esac
+          rm "$file"
+          bin=$(dirname "$(find "$PWD" -maxdepth 3 -type f \( -name blood -o -name blood.exe \) | head -1)")
+          if [ "$RUNNER_OS" = Windows ]; then
+            cygpath -w "$bin" >> "$GITHUB_PATH"
+            echo 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
+            echo 'BLOOD_CPU=x86-64-v2' >> "$GITHUB_ENV"
+          else
+            echo "$bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 lld-19 pkg-config wayland-protocols libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev mesa-vulkan-drivers
+          for t in clang clang++ ld.lld; do sudo ln -sf /usr/bin/$t-19 /usr/local/bin/$t; done
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c -
+          unzip -q wgpu.zip -d wgpu
+          sudo cp -r wgpu/include/webgpu /usr/local/include/
+          sudo cp wgpu/lib/libwgpu_native.a /usr/local/lib/
+          echo 'BLOOD_CPU=x86-64-v2' >> "$GITHUB_ENV"
+
+      - name: Test
+        run: blood --no-color --all-errors test src
+
+      - name: Build
+        run: |
+          case "$RUNNER_OS" in
+            Windows) pwsh -NoProfile -File scripts/build-windows.ps1 ;;
+            macOS) bash scripts/build-macos.sh ;;
+            Linux) bash scripts/build-linux.sh ;;
+          esac
+
+      - name: Scan and draw one frame
+        run: |
+          set -euo pipefail
+          mkdir -p shots
+          blood --no-color build diskitude.tour.main -o dist/tour
+          ls dist
+          dist/tour "$PWD" "m 700 450,w 200" --headless-render shots/chart-$RUNNER_OS.png --frames 9999
+          test -s shots/chart-$RUNNER_OS.png
+          rm -f dist/tour dist/tour.exe
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.os }}
+          path: shots
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.os }}
+          path: |
+            dist/diskitude-blood.exe
+            dist/diskitude-blood-linux-x86_64
+            dist/diskitude-blood-macos-arm64
+            dist/diskitude-blood-macos-arm64.app.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          merge-multiple: true
+          path: files
+      - run: |
+          cd files
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *
+        env:
+          GH_TOKEN: ${{ github.token }}
