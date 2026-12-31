@@ -24,6 +24,8 @@ pub struct App {
     /// Window size in points.
     pub w: f32 = 1080.0
     pub h: f32 = 760.0
+    /// Size of a screen pixel, in points.
+    pub px: f32 = 1.0
     pub now_ns: u64 = 0u64
 
     /// The folder at the center.
@@ -124,7 +126,11 @@ pub fn App.title(a: App) -> str { if a.chart { "$TITLE — ${a.root}" } else { T
 /// Size of the chart's area.
 pub fn App.stage(a: App) -> (f32, f32) { (a.w, std.f32.max(a.h - BAR_H - STATUS_H, 1.0)) }
 
-pub fn App.geometry(a: App, w: f32, h: f32) -> diskitude.sunburst.Geometry { diskitude.sunburst.Geometry.new(w, h, a.layout.rings.len()) }
+pub fn App.geometry(a: App, w: f32, h: f32) -> diskitude.sunburst.Geometry {
+    let g = diskitude.sunburst.Geometry.new(w, h, a.layout.rings.len())
+    g.px = a.px
+    g
+}
 
 pub fn App.can_go_up(a: App) -> bool { a.view != diskitude.tree.ROOT }
 

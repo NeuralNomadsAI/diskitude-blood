@@ -127,6 +127,8 @@ pub struct Geometry {
     pub cx: f32
     pub cy: f32
     pub radius: f32
+    /// Size of a screen pixel, in points.
+    pub px: f32 = 1.0
     priv rings: u64
     priv edges: [f32; 9]
 }
@@ -271,8 +273,7 @@ pub fn hover_mesh(g: Geometry, l: Layout, item: Item) -> Vec<ui.engine.TriInst> 
     band(mut out, g, r1 - half, r1 + half, s.a0, s.a1, s.a0, s.a1, line)
     band(mut out, g, r0 - half, r0 + half, s.a0, s.a1, s.a0, s.a1, line)
     if (s.a1 - s.a0) < 6.28 {
-        spoke(mut out, g, r0, r1, s.a0, half * 2.0, line)
-        spoke(mut out, g, r0, r1, s.a1, half * 2.0, line)
+        for a in [s.a0, s.a1] { band(mut out, g, r0, r1, a - half / r0, a + half / r0, a - half / r1, a + half / r1, line) }
     }
     out
 }
@@ -291,9 +292,14 @@ priv fn wedge(mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32, a0
     if r1 - r0 < 1.5 || sweep <= 0.0001 { return }
     let inner = r0 + GAP
     let outer = r1 - GAP
-    // Below two points wide, a sector is a plain spoke: gaps would eat it.
+    // Below two points wide, a gap would eat the sector. It reaches half a pixel under its
+    // neighbours instead, or their smooth edges would let the background through.
     if sweep * inner < 2.0 {
-        spoke(mut out, g, inner, outer, (a0 + a1) * 0.5, std.f32.clamp(sweep * (inner + outer) * 0.5, 0.75, 2.0), color)
+        let mid = (a0 + a1) * 0.5
+        let reach = g.px * 0.5
+        let at_inner = std.f32.max(sweep * 0.5, 0.25 / inner) + reach / inner
+        let at_outer = std.f32.max(sweep * 0.5, 0.25 / outer) + reach / outer
+        band(mut out, g, inner, outer, mid - at_inner, mid + at_inner, mid - at_outer, mid + at_outer, color)
         return
     }
     // A full circle has no neighbour to keep away from.
@@ -307,6 +313,10 @@ priv fn band(
     in0: f32, in1: f32, out0: f32, out1: f32, color: ui.Color,
 ) {
     let steps = std.num.max<u64>(std.f32.ceil((out1 - out0) / ARC_STEP).to_u64(), 1u64)
+    if !diskitude.os.WINDOWS() && !diskitude.os.MACOS() {
+        smooth_band(mut out, g, r0, r1, in0, in1, out0, out1, color, steps)
+        return
+    }
     let p = at(g, r0, in0)
     let q = at(g, r1, out0)
     for i in 1u64..=steps {
@@ -319,14 +329,66 @@ priv fn band(
     }
 }
 
-/// A straight line along a radius.
-priv fn spoke(mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32, angle: f32, width: f32, color: ui.Color) {
-    let (sin, cos) = std.f32.sin_cos(angle)
-    let dx = cos * width * 0.5
-    let dy = sin * width * 0.5
-    let (px, py) = at(g, r0, angle)
-    let (qx, qy) = at(g, r1, angle)
-    quad(mut out, (px - dx, py - dy), (qx - dx, qy - dy), (qx + dx, qy + dy), (px + dx, py + dy), color, false, false)
+/// `band` where the toolkit does not smooth triangles (Linux): each edge is a strip one pixel wide
+/// that fades to nothing.
+priv fn smooth_band(
+    mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32,
+    in0: f32, in1: f32, out0: f32, out1: f32, color: ui.Color, steps: u64,
+) {
+    let h = g.px * 0.5
+    let inner = (in1 - in0) * r0
+    let outer = (out1 - out0) * r1
+    let circle = in1 - in0 >= 6.283
+    // The ends of a narrow sector are too short to need smoothing.
+    let narrow = inner < 3.0
+    let rows: u64 = if narrow { 2u64 } else { 4u64 }
+    let radius: [f32; 4] = if narrow { [r0, r1, r1, r1] } else { [r0 - h, r0 + h, r1 - h, r1 + h] }
+    let columns = if circle { steps + 1u64 } else { steps + 3u64 }
+    let was: [(f32, f32); 4] = [(0.0, 0.0); 4]
+    let was_ink: [f32; 4] = [0.0; 4]
+    for c in 0u64..columns {
+        let now: [(f32, f32); 4] = [(0.0, 0.0); 4]
+        let ink: [f32; 4] = [0.0; 4]
+        let edge = !circle && (c == 0u64 || c + 1u64 == columns)
+        let k = if circle { c } else { std.num.min<u64>(std.u64.saturating_sub(c, 1u64), steps) }
+        let f = k.to_f32() / steps.to_f32()
+        for i in 0u64..rows {
+            let low = i < rows / 2u64
+            let width = if low { inner } else { outer }
+            let push: f32 = if circle {
+                0.0
+            } else if edge {
+                if c == 0u64 { -h } else { h }
+            } else if k == 0u64 {
+                std.f32.min(h, width * 0.5)
+            } else if k == steps {
+                -std.f32.min(h, width * 0.5)
+            } else {
+                0.0
+            }
+            let angle = if low { std.f32.lerp(in0, in1, f) } else { std.f32.lerp(out0, out1, f) }
+            now[i] = at(g, radius[i], angle + push / std.f32.max(radius[i], 1.0))
+            let end = !narrow && (i == 0u64 || i == 3u64)
+            ink[i] = if edge || end { 0.0 } else { std.f32.min(width / (2.0 * h), 1.0) }
+        }
+        if c > 0u64 {
+            for i in 1u64..rows {
+                let j = i - 1u64
+                blend(mut out, was[j], was[i], now[i], color, was_ink[j], was_ink[i], ink[i])
+                blend(mut out, was[j], now[i], now[j], color, was_ink[j], ink[i], ink[j])
+            }
+        }
+        was = now
+        was_ink = ink
+    }
+}
+
+priv fn blend(
+    mut out: Vec<ui.engine.TriInst>, a: (f32, f32), b: (f32, f32), c: (f32, f32),
+    color: ui.Color, ia: f32, ib: f32, ic: f32,
+) {
+    let (ca, cb, cc) = (ui.Color.scale_alpha(color, ia), ui.Color.scale_alpha(color, ib), ui.Color.scale_alpha(color, ic))
+    out.push(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, ca, cb, cc, 1.0, ui.engine.NO_CLIP, 0u32))
 }
 
 priv fn at(g: Geometry, r: f32, angle: f32) -> (f32, f32) {

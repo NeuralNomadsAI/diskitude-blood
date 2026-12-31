@@ -26,9 +26,12 @@ uint64_t dk_volumes(uint8_t *out, size_t cap) {
     while (f && getmntent_r(f, &m, line, sizeof line)) {
         const char *d = m.mnt_dir;
         // What a file manager lists: removable and manually mounted drives, and a separate /home.
-        if (!strncmp(d, "/media/", 7) || !strncmp(d, "/run/media/", 11) || !strncmp(d, "/mnt/", 5) ||
-            !strcmp(d, "/mnt") || !strcmp(d, "/home"))
-            n = add_path(d, out, cap, n);
+        if (strncmp(d, "/media/", 7) && strncmp(d, "/run/media/", 11) && strncmp(d, "/mnt/", 5) &&
+            strcmp(d, "/mnt") && strcmp(d, "/home"))
+            continue;
+        if (!strcmp(m.mnt_type, "tmpfs") || !strcmp(m.mnt_type, "overlay") || !strcmp(m.mnt_type, "squashfs"))
+            continue;
+        n = add_path(d, out, cap, n);
     }
     if (f) endmntent(f);
     return n;

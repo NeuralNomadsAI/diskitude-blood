@@ -243,8 +243,11 @@ priv fn legend(mut v: ui.View<diskitude.app.Msg>) {
 priv fn start(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
     v.col("start", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
         text(mut v, "title", diskitude.app.TITLE, font(22.0, ui.FACE_SEMIBOLD), diskitude.palette.text())
-        text(mut v, "hint", "Drop a folder here or pick a location to visualize space in real time", f_text(), diskitude.palette.weak())
-        v.col("places", ui.Box { w: .Fixed { pt: CARD_W }, gap: 8.0 }) { mut v =>
+        // The Linux toolkit has no way to receive a drop.
+        let hint = if diskitude.os.WINDOWS() || diskitude.os.MACOS() { "Drop a folder here or pick a location" } else { "Pick a location" }
+        text(mut v, "hint", "$hint to visualize space in real time", f_text(), diskitude.palette.weak())
+        let tall = a.quick.len().to_f32() * 57.0
+        v.scroll("places", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: std.f32.min(tall, v.vp().h - 190.0) }, gap: 8.0 }) { mut v =>
             for i in 0u64..a.quick.len() { place(a.quick[i], i, mut v) }
         }
         v.row("actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>

@@ -53,6 +53,7 @@ pub fn window(core: diskitude.scan.Core) -> u8 needs { diskitude.os.Os, ui.Windo
         if r.window(ui.app.MAIN) is .Some(info) && info.w > 1.0 && info.h > 1.0 {
             a.w = info.w
             a.h = info.h
+            a.px = 1.0 / std.f32.max(info.scale, 1.0)
         }
         let chosen = diskitude.os.take_path()
         if !chosen.is_empty() { a.scan(core, chosen) }
