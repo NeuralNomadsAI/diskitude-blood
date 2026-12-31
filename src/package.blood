@@ -11,7 +11,7 @@ Package {
         copyright: "MIT License"
     }
     ffi: Ffi {
-        symbols: ["dk_*"]
+        symbols: ["dk_*", "blood_ui_post_event"]
         windows: Link {
             c_sources: ["native/win.c"]
             c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]

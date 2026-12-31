@@ -20,7 +20,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn window(core: diskitude.scan.Core) -> u8 needs { diskitude.os.Os, ui.WindowHost, std.sys.Env } {
+pub fn window(core: diskitude.scan.Core) -> u8 needs { diskitude.os.Os, ui.WindowHost, std.sys.Env } {
     let r = ui.app.Runner.open<ui.app.Main, diskitude.app.Msg>()
     defer r.close()
     let a = diskitude.app.App.new()
