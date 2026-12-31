@@ -25,6 +25,8 @@ pub shareable extern service Os {
     fn vol_info(vol: u64, field: u32) -> u64 = "dk_vol_info"
     fn vol_record(vol: u64, number: u64, mut out: [u8]) -> u64 = "dk_vol_record"
     fn vol_read(vol: u64, offset: u64, mut out: [u8]) -> u64 = "dk_vol_read"
+    fn vol_queue(vol: u64, pieces: [u8]) -> bool = "dk_vol_queue"
+    fn vol_next(vol: u64, mut out: [u8]) -> u64 = "dk_vol_next"
     fn vol_close(vol: u64) = "dk_vol_close"
 
     fn watch_open(path: [u8]) -> u64 = "dk_watch_open"
@@ -56,6 +58,7 @@ pub const MISSING: u32 = 0u32
 pub const DIR: u32 = 2u32
 pub const RECORD_HEAD: u64 = 19u64
 pub const VOL_DENIED: u64 = 1u64
+pub const VOL_PIECE: u64 = 2_097_152u64
 
 pub fn WINDOWS() -> bool { std.os.target_os() == 2u8 }
 pub fn MACOS() -> bool { std.os.target_os() == 1u8 }

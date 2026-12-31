@@ -43,6 +43,12 @@ uint64_t dk_vol_open(uint32_t drive);
 uint64_t dk_vol_info(uint64_t vol, uint32_t field);  // 0 cluster, 1 record, 2 $MFT bytes, 3 $MFT LCN
 uint64_t dk_vol_record(uint64_t vol, uint64_t number, uint8_t *out, size_t cap);
 uint64_t dk_vol_read(uint64_t vol, uint64_t offset, uint8_t *out, size_t cap);
+// Reads many places in order, several at a time. `pieces` holds u64 pairs (offset, length), each at
+// most DK_VOL_PIECE; dk_vol_next then returns them one by one, 0 at the end or on an error.
+#define DK_VOL_PIECE (2u << 20)
+#define DK_VOL_DEPTH 8
+bool dk_vol_queue(uint64_t vol, const uint8_t *pieces, size_t len);
+uint64_t dk_vol_next(uint64_t vol, uint8_t *out, size_t cap);
 void dk_vol_close(uint64_t vol);
 
 // --- live changes: NUL-separated paths relative to the root, 0 on timeout

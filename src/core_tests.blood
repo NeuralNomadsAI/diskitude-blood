@@ -181,6 +181,23 @@ test "NTFS data runs decode, with negative jumps" {
     assert runs[1u64].0 == 240u64 && runs[1u64].1 == 8u64
 }
 
+test "the whole NTFS table is read, except its unused stretches" {
+    let mb: u64 = 1_048_576u64
+    // 5 MB of 1 KB records in two places; only the first and the last are in use.
+    let runs: Vec<(u64, u64)> = [(100u64, 768u64), (9000u64, 512u64)]
+    let used = std.Vec.zeroed_u8(640u64)
+    used[0u64] = 1u8
+    used[639u64] = 128u8
+    let .Some(got) = diskitude.mft.pieces(runs, 4096u64, 1024u64, 5120u64, used) else { assert false; return }
+    assert got.len() == 2u64
+    assert got[0u64] == diskitude.mft.Piece { offset: 409_600u64, bytes: 2u64 * mb, number: 0u64 }
+    assert got[1u64] == diskitude.mft.Piece { offset: 9000u64 * 4096u64, bytes: 2u64 * mb, number: 3072u64 }
+    // Without the map of used records, everything is read; a table with a part missing is refused.
+    let .Some(all) = diskitude.mft.pieces(runs, 4096u64, 1024u64, 5120u64, []) else { assert false; return }
+    assert all.len() == 3u64
+    assert diskitude.mft.pieces(runs, 4096u64, 1024u64, 5121u64, used) is .None
+}
+
 // ---------------------------------------------------------------- update
 
 test "only a newer release with our file is offered" {

@@ -175,6 +175,8 @@ uint64_t dk_vol_record(uint64_t vol, uint64_t number, uint8_t *out, size_t cap) 
 uint64_t dk_vol_read(uint64_t vol, uint64_t offset, uint8_t *out, size_t cap) {
     return (void)vol, (void)offset, (void)out, (void)cap, 0;
 }
+bool dk_vol_queue(uint64_t vol, const uint8_t *pieces, size_t len) { return (void)vol, (void)pieces, (void)len, false; }
+uint64_t dk_vol_next(uint64_t vol, uint8_t *out, size_t cap) { return (void)vol, (void)out, (void)cap, 0; }
 void dk_vol_close(uint64_t vol) { (void)vol; }
 
 // ---------------------------------------------------------------- mailbox
@@ -223,17 +225,6 @@ static int finish(pid_t pid) {
     int status = 1;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-}
-
-// Starts `argv` and forgets it, without leaving a zombie behind.
-static void *reap(void *pid) {
-    finish((pid_t)(intptr_t)pid);
-    return NULL;
-}
-static void launch(char *const argv[]) {
-    pid_t pid = start(argv, -1);
-    pthread_t t;
-    if (pid && pthread_create(&t, NULL, reap, (void *)(intptr_t)pid) == 0) pthread_detach(t);
 }
 
 static pid_t start_list(const uint8_t *args, size_t len, int out) {

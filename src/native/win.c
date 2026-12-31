@@ -217,7 +217,16 @@ void dk_dir_close(uint64_t dir) {
 
 typedef struct {
     HANDLE h;
+    wchar_t path[8];
     NTFS_VOLUME_DATA_BUFFER info;
+    // Reading ahead: a ring of requests on an unbuffered handle, which keeps an SSD busy.
+    HANDLE ahead;
+    uint64_t *pieces;  // offset, length
+    size_t count, sent, done;
+    struct {
+        OVERLAPPED ov;
+        uint8_t *buf;
+    } slot[DK_VOL_DEPTH];
 } Volume;
 
 uint64_t dk_vol_open(uint32_t drive) {
@@ -235,6 +244,7 @@ uint64_t dk_vol_open(uint32_t drive) {
         return 0;
     }
     v->h = h;
+    memcpy(v->path, path, sizeof path);
     return (uint64_t)(uintptr_t)v;
 }
 
@@ -273,8 +283,63 @@ uint64_t dk_vol_read(uint64_t vol, uint64_t offset, uint8_t *out, size_t cap) {
     return ReadFile(v->h, out, (DWORD)cap, &got, &at) ? got : 0;
 }
 
+static void vol_send(Volume *v) {
+    size_t s = v->sent % DK_VOL_DEPTH;
+    uint64_t at = v->pieces[v->sent * 2], len = v->pieces[v->sent * 2 + 1];
+    HANDLE event = v->slot[s].ov.hEvent;
+    v->slot[s].ov = (OVERLAPPED){.Offset = (DWORD)at, .OffsetHigh = (DWORD)(at >> 32), .hEvent = event};
+    // A failure to start shows up as a failed result in dk_vol_next.
+    if (!ReadFile(v->ahead, v->slot[s].buf, (DWORD)len, NULL, &v->slot[s].ov) && GetLastError() != ERROR_IO_PENDING) {
+        v->slot[s].ov.Internal = (ULONG_PTR)-1;
+        SetEvent(event);
+    }
+    v->sent++;
+}
+
+bool dk_vol_queue(uint64_t vol, const uint8_t *pieces, size_t len) {
+    Volume *v = (Volume *)(uintptr_t)vol;
+    v->ahead = CreateFileW(v->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, NULL);
+    v->pieces = malloc(len);
+    if (v->ahead == INVALID_HANDLE_VALUE || !v->pieces) return false;
+    memcpy(v->pieces, pieces, len);
+    v->count = len / 16;
+    for (size_t i = 0; i < DK_VOL_DEPTH; i++) {
+        v->slot[i].buf = VirtualAlloc(NULL, DK_VOL_PIECE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        v->slot[i].ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!v->slot[i].buf || !v->slot[i].ov.hEvent) return false;
+    }
+    while (v->sent < v->count && v->sent < DK_VOL_DEPTH) vol_send(v);
+    return true;
+}
+
+uint64_t dk_vol_next(uint64_t vol, uint8_t *out, size_t cap) {
+    Volume *v = (Volume *)(uintptr_t)vol;
+    if (v->done == v->sent) return 0;
+    size_t s = v->done % DK_VOL_DEPTH;
+    uint64_t want = v->pieces[v->done * 2 + 1];
+    DWORD got = 0;
+    bool ok = GetOverlappedResult(v->ahead, &v->slot[s].ov, &got, TRUE) && got == want && got <= cap;
+    if (ok) memcpy(out, v->slot[s].buf, got);
+    v->done++;
+    if (ok && v->sent < v->count) vol_send(v);
+    return ok ? got : 0;
+}
+
 void dk_vol_close(uint64_t vol) {
     Volume *v = (Volume *)(uintptr_t)vol;
+    if (v->ahead && v->ahead != INVALID_HANDLE_VALUE) {
+        // The buffers belong to the disk until every request has ended.
+        CancelIoEx(v->ahead, NULL);
+        for (DWORD got; v->done < v->sent; v->done++)
+            GetOverlappedResult(v->ahead, &v->slot[v->done % DK_VOL_DEPTH].ov, &got, TRUE);
+        CloseHandle(v->ahead);
+    }
+    for (size_t i = 0; i < DK_VOL_DEPTH; i++) {
+        if (v->slot[i].buf) VirtualFree(v->slot[i].buf, 0, MEM_RELEASE);
+        if (v->slot[i].ov.hEvent) CloseHandle(v->slot[i].ov.hEvent);
+    }
+    free(v->pieces);
     CloseHandle(v->h);
     free(v);
 }

@@ -11,6 +11,18 @@ static uint64_t dk_other_dev(void) { return 0; }
 
 #include "posix.inc"
 
+// Starts `argv` and forgets it, without leaving a zombie behind.
+static void *reap(void *pid) {
+    finish((pid_t)(intptr_t)pid);
+    return NULL;
+}
+
+static void launch(char *const argv[]) {
+    pid_t pid = start(argv, -1);
+    pthread_t t;
+    if (pid && pthread_create(&t, NULL, reap, (void *)(intptr_t)pid) == 0) pthread_detach(t);
+}
+
 static uint64_t add_path(const char *path, uint8_t *out, size_t cap, uint64_t n) {
     size_t k = strlen(path) + 1;
     if (n + k > cap) return n;
