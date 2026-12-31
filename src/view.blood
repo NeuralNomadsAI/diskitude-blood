@@ -68,7 +68,7 @@ priv fn bar(mut v: ui.View<diskitude.app.Msg>, h: f32, gap: f32) -> ui.Box {
 }
 
 priv fn top_bar(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
-    let room = v.vp().w - 24.0 - 180.0 - v.measure_text(a.badge, f_small()) - 40.0 - 90.0
+    let room = v.vp().w - 24.0 - 140.0 - v.measure_text(a.badge, f_small()) - 40.0 - 90.0
     if !a.update.is_empty() { room = room - v.measure_text(a.update, f_ui()) - 30.0 }
     if a.needs_admin && !a.elevated { room = room - 140.0 }
     v.row("bar", bar(mut v, diskitude.app.BAR_H - 1.0, 6.0)) { mut v =>
@@ -167,7 +167,9 @@ priv fn stage(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
             let max = std.num.max<u64>((hole * 1.8 / 7.0).to_u64(), 8u64)
             text(mut v, "size", a.center.size, font(20.0, ui.FACE_SEMIBOLD), diskitude.palette.text())
             text(mut v, "name", diskitude.fmt.ellipsize(a.center.name, max), font(13.0, ui.FACE_MEDIUM), diskitude.palette.weak())
-            text(mut v, "detail", a.center.detail, f_small(), diskitude.palette.weak())
+            if v.measure_text(a.center.detail, f_small()) < hole * 1.75 {
+                text(mut v, "detail", a.center.detail, f_small(), diskitude.palette.weak())
+            }
         }
         v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(14.0) }) { mut v => legend(mut v) }
         if !a.error.is_empty() {

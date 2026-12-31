@@ -1,6 +1,6 @@
 /// Plays input into the real window, off screen, for checking what it looks like:
 /// `tour FOLDER STEPS --headless-render out.png --frames 9999`, where STEPS is a comma-separated
-/// list of `m X Y` (move), `l X Y` / `r X Y` (click), `k CODE` (key) and `w MS` (wait).
+/// list of `m X Y` (move), `l X Y` / `r X Y` (click), `k CODE` (key), `s W H` (window size) and `w MS` (wait).
 namespace diskitude.tour
 
 pub shareable extern service Input {
@@ -43,6 +43,7 @@ priv fn play(core: diskitude.scan.Core, steps: str) needs { diskitude.os.Os, Inp
             "m" => { let _ = Input.post(host, ui.engine.EV_MOVE.to_u64(), 0u64, a, b) }
             "l" => click(host, 0u64, a, b)
             "r" => click(host, 1u64 << ui.engine.BUTTON_SHIFT.to_u64(), a, b)
+            "s" => { let _ = Input.post(host, ui.engine.EV_RESIZE.to_u64(), 0u64, a, b) }
             "k" => { let _ = Input.post(host, ui.engine.EV_KEY.to_u64(), 0u64, x.to_i64(), 0i64) }
             _ => diskitude.os.Os.sleep(x.to_u32())
         }
