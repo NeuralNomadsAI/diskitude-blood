@@ -1,0 +1,393 @@
+/// What the window knows, and how it answers events. `App.sync` copies everything the view needs
+/// out of the hub, so drawing never waits for a worker.
+namespace diskitude.app
+
+pub const TITLE: str = "diskitude-blood 0.1"
+pub const BAR_H: f32 = 42.0
+pub const STATUS_H: f32 = 28.0
+
+/// A place to scan offered on the start screen.
+pub struct Quick { pub path: str, pub label: str, pub detail: str, pub used: Option<f32> }
+
+/// The three lines in the middle of the chart.
+pub struct Readout { pub size: str = "", pub name: str = "", pub detail: str = "" }
+
+pub struct Crumb { pub id: u32, pub label: str }
+
+pub struct Menu { pub id: u32, pub x: f32, pub y: f32, pub title: str, pub size: str, pub can_zoom: bool }
+
+pub struct App {
+    /// Showing the chart rather than the start screen.
+    pub chart: bool = false
+    pub elevated: bool
+    pub quick: Vec<Quick> = []
+    /// Window size in points.
+    pub w: f32 = 1080.0
+    pub h: f32 = 760.0
+    pub now_ns: u64 = 0u64
+
+    /// The folder at the center.
+    pub view: u32 = diskitude.tree.ROOT
+    pub layout: diskitude.sunburst.Layout = diskitude.sunburst.Layout.empty()
+    pub zoom: Option<diskitude.sunburst.Zoom> = .None
+    pub hover: diskitude.sunburst.Hit = .None
+    /// The lit sector is a folder one can enter.
+    pub hover_dir: bool = false
+    pub menu: Option<Menu> = .None
+    /// Triangles for a chart of `mesh_w` by `mesh_h`.
+    pub mesh: Vec<ui.engine.TriInst> = []
+    pub mesh_w: f32 = 0.0
+    pub mesh_h: f32 = 0.0
+
+    pub root: str = ""
+    pub crumbs: Vec<Crumb> = []
+    pub center: Readout = Readout {}
+    pub status: str = ""
+    pub disk: str = ""
+    pub badge: str = ""
+    pub live: bool = false
+    pub scanning: bool = false
+    pub permille: u64 = 0u64
+    pub needs_admin: bool = false
+    pub error: str = ""
+    pub update: str = ""
+    /// `update` is an offer rather than a progress report.
+    pub can_update: bool = false
+    pub installed: bool = false
+
+    /// Something the hub did not cause needs a new copy.
+    priv stale: bool = true
+    priv rev: u64 = 0u64
+    priv version: u64 = 0u64
+    priv epoch: u64 = 0u64
+    priv laid_out: u32 = diskitude.tree.NONE
+    /// Path of `view` below the root: node numbers do not survive a table preview.
+    priv view_rel: Vec<u8> = []
+}
+
+@derive(Copy)
+pub enum Msg {
+    Tick
+    Hover { hit: diskitude.sunburst.Hit }
+    Press { hit: diskitude.sunburst.Hit }
+    Menu { hit: diskitude.sunburst.Hit, x: f32, y: f32 }
+    CloseMenu
+    Escape
+    Go { id: u32 }
+    Up
+    Rescan
+    Stop
+    Drives
+    PickFolder
+    Quick { ix: u64 }
+    Reveal
+    Open
+    Copy
+    Trash
+    Admin
+    Update
+}
+
+pub fn App.new() -> App needs { diskitude.os.Os } {
+    let a = App { elevated: diskitude.os.Os.is_elevated() }
+    a.list_places()
+    a
+}
+
+priv fn App.list_places(mut a: App) needs { diskitude.os.Os } {
+    a.quick.clear()
+    let home = diskitude.os.home()
+    if !home.is_empty() {
+        let t = diskitude.tree.Tree.new(home)
+        a.quick.push(place(home, "Home (${t.label(diskitude.tree.ROOT)})"))
+    }
+    for v in diskitude.os.volumes() {
+        let fs = diskitude.os.fs_name(v)
+        a.quick.push(place(v, if fs.is_empty() { v.clone() } else { "$v ($fs)" }))
+    }
+}
+
+priv fn place(path: str, label: str) -> Quick needs { diskitude.os.Os } {
+    let total = diskitude.os.Os.disk_total(path)
+    if total == 0u64 { return Quick { path: path.clone(), label: label.clone(), detail: "", used: .None } }
+    let free = std.num.min<u64>(diskitude.os.Os.disk_free(path), total)
+    Quick {
+        path: path.clone()
+        label: label.clone()
+        detail: "${diskitude.fmt.bytes(free)} free of ${diskitude.fmt.bytes(total)}"
+        used: .Some((total - free).to_f32() / total.to_f32())
+    }
+}
+
+pub fn App.title(a: App) -> str { if a.chart { "$TITLE — ${a.root}" } else { TITLE.clone() } }
+
+/// Size of the chart's area.
+pub fn App.stage(a: App) -> (f32, f32) { (a.w, std.f32.max(a.h - BAR_H - STATUS_H, 1.0)) }
+
+pub fn App.geometry(a: App, w: f32, h: f32) -> diskitude.sunburst.Geometry { diskitude.sunburst.Geometry.new(w, h, a.layout.rings.len()) }
+
+pub fn App.can_go_up(a: App) -> bool { a.view != diskitude.tree.ROOT }
+
+/// The picture moves on its own.
+pub fn App.is_animating(a: App) -> bool { !(a.zoom is .None) }
+
+pub fn App.scan(mut a: App, core: diskitude.scan.Core, path: str) needs { diskitude.os.Os } {
+    diskitude.scan.start(core, path)
+    a.chart = true
+    a.view = diskitude.tree.ROOT
+    a.view_rel = []
+    a.zoom = .None
+    a.hover = .None
+    a.menu = .None
+    a.stale = true
+}
+
+/// Moves `id` to the center.
+priv fn App.go(mut a: App, core: diskitude.scan.Core, id: u32) {
+    a.menu = .None
+    let inward = core.hub.with { mut h =>
+        let t = h.tree
+        if t.epoch != a.epoch || id == a.view || !t.is_valid(id) || !t.node(id).is_dir() {
+            Option<bool>.None
+        } else {
+            Option.Some(t.is_within(id, a.view))
+        }
+    }
+    if inward is .Some(inward) {
+        let from = std.mem.replace(mut a.layout, diskitude.sunburst.Layout.empty())
+        a.zoom = .Some(diskitude.sunburst.Zoom { from: move from, start_ns: a.now_ns, inward })
+        a.view = id
+        a.hover = .None
+        a.stale = true
+    }
+}
+
+priv fn App.up(mut a: App, core: diskitude.scan.Core) {
+    if !a.can_go_up() || !a.chart { return }
+    let parent = core.hub.with { mut h => if h.tree.epoch == a.epoch { h.tree.node(a.view).parent } else { diskitude.tree.NONE } }
+    if parent != diskitude.tree.NONE { a.go(core, parent) }
+}
+
+/// The path of the item whose menu is open, and closes the menu.
+priv fn App.menu_path(mut a: App, core: diskitude.scan.Core) -> Vec<u8> {
+    let menu = std.mem.replace(mut a.menu, .None)
+    let .Some(m) = move menu else { return [] }
+    core.hub.with { mut h => if h.tree.epoch == a.epoch && h.tree.is_valid(m.id) { h.tree.path(m.id) } else { [] } }
+}
+
+pub fn update(mut a: App, core: diskitude.scan.Core, msg: Msg, host: u64) needs { diskitude.os.Os } {
+    match msg {
+        .Tick => ()
+        .Hover { hit } => {
+            a.hover = hit
+            a.stale = true
+        }
+        .Press { hit } => match hit {
+            .Center => a.up(core)
+            .Sector { item } => if item is .Node { id } { a.go(core, id) }
+            .None => ()
+        }
+        .Menu { hit, x, y } => {
+            let id = match hit {
+                .Center => a.view
+                .Sector { item } => if item is .Node { id } { id } else { diskitude.tree.NONE }
+                .None => diskitude.tree.NONE
+            }
+            a.open_menu(core, id, x, y)
+        }
+        .CloseMenu => a.menu = .None
+        .Escape => if a.menu is .Some(_) { a.menu = .None } else if a.scanning { diskitude.scan.stop(core) }
+        .Go { id } => a.go(core, id)
+        .Up => a.up(core)
+        .Rescan => if a.chart { a.scan(core, a.root.clone()) }
+        .Stop => diskitude.scan.stop(core)
+        .Drives => {
+            diskitude.scan.stop(core)
+            a.chart = false
+            a.menu = .None
+            a.list_places()
+        }
+        .PickFolder => diskitude.os.Os.pick_folder(host, if a.chart { a.root } else { "" })
+        .Quick { ix } => a.scan(core, a.quick[ix].path.clone())
+        .Reveal => diskitude.os.Os.reveal(a.menu_path(core))
+        .Open => diskitude.os.Os.open(a.menu_path(core))
+        .Copy => diskitude.os.Os.copy(a.menu_path(core), host)
+        .Trash => a.trash(core)
+        .Admin => {
+            if diskitude.os.Os.relaunch(if a.chart { a.root } else { "" }, true) { diskitude.os.Os.exit(0) }
+        }
+        .Update => {
+            let _ = core.installs.try_send(true)
+            a.can_update = false
+        }
+    }
+}
+
+priv fn App.open_menu(mut a: App, core: diskitude.scan.Core, id: u32, x: f32, y: f32) {
+    a.menu = core.hub.with { mut h =>
+        let t = h.tree
+        if id == diskitude.tree.NONE || t.epoch != a.epoch || !t.is_valid(id) {
+            Option<Menu>.None
+        } else {
+            let n = t.node(id)
+            Option.Some(Menu {
+                id
+                x
+                y
+                title: diskitude.fmt.ellipsize(t.label(id), 24)
+                size: diskitude.fmt.bytes(n.size)
+                can_zoom: n.is_dir() && id != a.view
+            })
+        }
+    }
+}
+
+priv fn App.trash(mut a: App, core: diskitude.scan.Core) needs { diskitude.os.Os } {
+    let .Some(m) = a.menu else { return }
+    let id = m.id
+    let path = a.menu_path(core)
+    if id == diskitude.tree.ROOT || path.is_empty() { return }
+    let problem = diskitude.os.trash(path)
+    core.hub.with { mut h =>
+        if problem.is_empty() {
+            if h.tree.epoch == a.epoch { h.tree.remove(id) }
+        } else {
+            h.error = "Could not move to the trash: $problem"
+        }
+        h.rev += 1u64
+    }
+}
+
+/// Copies what changed out of the hub; true when the window must be drawn again.
+pub fn App.sync(mut a: App, core: diskitude.scan.Core) -> bool {
+    let changed = core.hub.with { mut h =>
+        if h.rev == a.rev && !a.stale {
+            false
+        } else {
+            a.take(h)
+            true
+        }
+    }
+    let moving = false
+    if a.zoom is .Some(z) {
+        moving = true
+        if z.progress(a.now_ns) is .None { a.zoom = .None }
+    }
+    let (w, h) = a.stage()
+    if changed || moving || a.mesh_w != w || a.mesh_h != h {
+        let geo = a.geometry(w, h)
+        a.mesh = if a.zoom is .Some(z) {
+            diskitude.sunburst.zoom_mesh(geo, a.layout, z, z.progress(a.now_ns) ?? 1.0)
+        } else {
+            diskitude.sunburst.mesh(geo, a.layout)
+        }
+        a.mesh_w = w
+        a.mesh_h = h
+        return true
+    }
+    false
+}
+
+priv fn App.take(mut a: App, h: diskitude.scan.Hub) {
+    a.rev = h.rev
+    a.stale = false
+    a.error = h.error.clone()
+    a.scanning = h.scanning
+    a.permille = h.permille
+    a.live = h.live
+    a.needs_admin = h.needs_admin
+    a.can_update = h.update is .Available { .. }
+    a.installed = h.update is .Installed
+    a.update = match h.update {
+        .None => ""
+        .Available { version } => "Update to $version"
+        .Downloading { percent } => "Downloading $percent%"
+        .Installed => "Restarting…"
+    }
+    if !a.chart { return }
+
+    let t = h.tree
+    a.root = t.root.clone()
+    if t.epoch != a.epoch {
+        // Every node has a new number: find the center folder again by its path.
+        a.epoch = t.epoch
+        a.view = t.find(a.view_rel)
+        a.laid_out = diskitude.tree.NONE
+        a.hover = .None
+        a.menu = .None
+        a.zoom = .None
+    }
+    if a.view == diskitude.tree.NONE || !t.is_valid(a.view) { a.view = diskitude.tree.ROOT }
+    if a.version != t.version || a.laid_out != a.view {
+        a.version = t.version
+        a.laid_out = a.view
+        a.view_rel = t.rel(a.view)
+        a.layout = diskitude.sunburst.Layout.compute(t, a.view)
+        if a.hover is .Sector { item } && a.layout.find(item) is .None { a.hover = .None }
+        a.crumbs = []
+        for id in t.ancestry(a.view) {
+            let label = if id == diskitude.tree.ROOT { t.root.clone() } else { t.label(id) }
+            a.crumbs.push(Crumb { id, label: diskitude.fmt.ellipsize(label, 34) })
+        }
+    }
+
+    a.center = a.readout(h)
+    a.status = a.status_line(h)
+    a.badge = if h.scanning {
+        "${diskitude.fmt.bytes(h.bytes)} · ${diskitude.fmt.count(h.files)} files"
+    } else if h.method.is_empty() {
+        "Stopped"
+    } else {
+        "${h.method} · ${diskitude.fmt.duration(h.elapsed_ms)}${if h.live { " · Live" } else { "" }}"
+    }
+    let events = if h.events > 0u64 { "${diskitude.fmt.count(h.events)} live updates · " } else { "" }
+    a.disk = if h.disk_total > 0u64 { "$events${diskitude.fmt.bytes(h.disk_free)} free / ${diskitude.fmt.bytes(h.disk_total)}" } else { events }
+}
+
+/// Size, name and detail for the middle of the chart.
+priv fn App.readout(mut a: App, h: diskitude.scan.Hub) -> Readout {
+    let t = h.tree
+    a.hover_dir = false
+    if a.hover is .Sector { item } {
+        match item {
+            .Node { id } => {
+                let n = t.node(id)
+                a.hover_dir = n.is_dir()
+                let share = diskitude.fmt.percent(n.size, t.node(n.parent).size)
+                let detail = if n.is_dir() { "$share · ${diskitude.fmt.count(n.files.to_u64())} files" } else { "$share of parent" }
+                return Readout { size: diskitude.fmt.bytes(n.size), name: t.label(id), detail }
+            }
+            .Small { parent, count, size } => {
+                return Readout {
+                    size: diskitude.fmt.bytes(size)
+                    name: "${diskitude.fmt.count(count)} smaller items"
+                    detail: diskitude.fmt.percent(size, t.node(parent).size)
+                }
+            }
+        }
+    }
+    let n = t.node(a.view)
+    let label = t.label(a.view)
+    if h.scanning {
+        let detail = if h.permille > 0u64 { "Scanning… ${h.permille / 10u64}%" } else { "Scanning…" }
+        let size = if a.view == diskitude.tree.ROOT { std.num.max<u64>(n.size, h.bytes) } else { n.size }
+        return Readout { size: diskitude.fmt.bytes(size), name: label, detail }
+    }
+    let detail = if a.view != diskitude.tree.ROOT { "Click center to go up" } else { "${diskitude.fmt.count(n.files.to_u64())} files" }
+    Readout { size: diskitude.fmt.bytes(n.size), name: label, detail }
+}
+
+priv fn App.status_line(a: App, h: diskitude.scan.Hub) -> str {
+    let t = h.tree
+    if a.hover is .Sector { item } {
+        match item {
+            .Node { id } => return std.text.from_utf8_lossy(t.path(id))
+            .Small { parent, count, .. } => {
+                return "${diskitude.fmt.count(count)} smaller items in ${std.text.from_utf8_lossy(t.path(parent))}"
+            }
+        }
+    }
+    if !h.scanning { return std.text.from_utf8_lossy(t.path(a.view)) }
+    if h.current.starts_with("Reading ") { return h.current.clone() }
+    if h.current.is_empty() { "Scanning ${t.root}…" } else { "Scanning ${h.current}" }
+}

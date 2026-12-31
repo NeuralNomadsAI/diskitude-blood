@@ -1,0 +1,365 @@
+/// The chart: a tree laid out as rings of sectors, their geometry, hit testing, and the triangles
+/// that draw them. Angles are in radians, 0 at twelve o'clock, growing clockwise.
+namespace diskitude.sunburst
+
+pub const MAX_RINGS: u64 = 8u64
+/// Sectors narrower than this join one "smaller items" sector.
+priv const MIN_ANGLE: f64 = 0.004
+priv const TAU: f64 = 6.283185307179586
+/// Radius of the center hole, as a share of the chart.
+priv const HOLE: f32 = 0.22
+/// Each ring is this much thinner than the one inside it.
+priv const RING_DECAY: f32 = 0.90
+/// An arc is drawn in steps of 1.5 degrees.
+priv const ARC_STEP: f32 = 0.02617994
+/// Half the gap left between two sectors, in points.
+priv const GAP: f32 = 0.45
+priv const ZOOM_NS: u64 = 240_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum Item {
+    Node { id: u32 }
+    /// Children of `parent` too small to be drawn on their own.
+    Small { parent: u32, count: u64, size: u64 }
+}
+
+@derive(Copy)
+pub struct Sector {
+    pub item: Item
+    pub a0: f32
+    pub a1: f32
+    pub color: ui.Color
+}
+
+pub struct Layout {
+    pub rings: Vec<Vec<Sector>> = []
+    /// Bytes of the folder at the center: a sector's color tells its share of them.
+    priv total: u64 = 0u64
+    /// Node to `ring << 32 | position`.
+    priv index: Map<u32, u64> = Map.new()
+}
+
+pub fn Layout.empty() -> Layout { Layout {} }
+
+pub fn Layout.compute(t: diskitude.tree.Tree, root: u32) -> Layout {
+    let l = Layout {}
+    if t.is_valid(root) { l.total = t.node(root).size }
+    if l.total > 0u64 { place(t, mut l, root, 0u64, 0.0, TAU) }
+    l
+}
+
+priv fn place(t: diskitude.tree.Tree, mut l: Layout, id: u32, ring: u64, a0: f64, a1: f64) {
+    let whole = t.node(id).size
+    if ring >= MAX_RINGS || whole == 0u64 { return }
+    let scale = (a1 - a0) / whole.to_f64()
+    // Only what will be visible is worth sorting: a folder can hold a million tiny files.
+    let big: Vec<(u64, u32)> = []
+    let count: u64 = 0u64
+    let small: u64 = 0u64
+    let c = t.node(id).first
+    while c != diskitude.tree.NONE {
+        let n = t.node(c)
+        if n.size.to_f64() * scale >= MIN_ANGLE {
+            big.push((n.size, c))
+        } else if n.size > 0u64 {
+            count += 1u64
+            small = std.u64.saturating_add(small, n.size)
+        }
+        c = n.next
+    }
+    big.sort_by({ (x: (u64, u32), y: (u64, u32)) -> Ordering => if x.0 == y.0 { x.1.cmp(y.1) } else { y.0.cmp(x.0) } })
+
+    let a = a0
+    for i in 0u64..big.len() {
+        let (size, child) = big[i]
+        let end = a + size.to_f64() * scale
+        let dir = t.node(child).is_dir()
+        let share = (size.to_f64() / l.total.to_f64()).to_f32()
+        push(mut l, ring, Sector {
+            item: .Node { id: child }
+            a0: a.to_f32()
+            a1: end.to_f32()
+            color: diskitude.palette.sector(share, ring.to_f32(), dir)
+        })
+        if dir { place(t, mut l, child, ring + 1u64, a, end) }
+        a = end
+    }
+    if count > 0u64 {
+        let end = std.f64.min(a + std.f64.max(small.to_f64() * scale, MIN_ANGLE / 2.0), a1)
+        if end - a > 0.0001 {
+            push(mut l, ring, Sector {
+                item: .Small { parent: id, count, size: small }
+                a0: a.to_f32()
+                a1: end.to_f32()
+                color: diskitude.palette.small()
+            })
+        }
+    }
+}
+
+priv fn push(mut l: Layout, ring: u64, s: Sector) {
+    while l.rings.len() <= ring { l.rings.push([]) }
+    if s.item is .Node { id } { l.index.insert(id, (ring << 32u64) | l.rings[ring].len()) }
+    l.rings[ring].push(s)
+}
+
+/// The ring and sector showing `id`.
+pub fn Layout.locate(l: Layout, id: u32) -> Option<(u64, Sector)> {
+    let .Some(at) = l.index.lookup(id) else { return .None }
+    let ring = at >> 32u64
+    .Some((ring, l.rings[ring][at & 0xFFFF_FFFFu64]))
+}
+
+/// The ring and sector of an item, whichever kind it is.
+pub fn Layout.find(l: Layout, item: Item) -> Option<(u64, Sector)> {
+    if item is .Node { id } { return l.locate(id) }
+    for r in 0u64..l.rings.len() {
+        for i in 0u64..l.rings[r].len() {
+            if l.rings[r][i].item == item { return .Some((r, l.rings[r][i])) }
+        }
+    }
+    .None
+}
+
+/// Where the chart sits in a `w` by `h` area.
+@derive(Copy)
+pub struct Geometry {
+    pub cx: f32
+    pub cy: f32
+    pub radius: f32
+    priv rings: u64
+    priv edges: [f32; 9]
+}
+
+pub fn Geometry.new(w: f32, h: f32, ring_count: u64) -> Geometry {
+    let rings = std.num.clamp<u64>(ring_count, 4u64, MAX_RINGS)
+    let sum: f32 = 0.0
+    let thick: f32 = 1.0
+    for _i in 0u64..rings {
+        sum = sum + thick
+        thick = thick * RING_DECAY
+    }
+    let edges: [f32; 9] = [1.0; 9]
+    let at = HOLE
+    thick = 1.0
+    for i in 0u64..rings {
+        edges[i] = at
+        at = at + (1.0 - HOLE) * thick / sum
+        thick = thick * RING_DECAY
+    }
+    edges[rings] = 1.0
+    Geometry {
+        cx: w * 0.5
+        cy: h * 0.5
+        radius: std.f32.max(std.f32.min(w, h) * 0.5 - 16.0, 40.0)
+        rings
+        edges
+    }
+}
+
+pub fn Geometry.hole(g: Geometry) -> f32 { g.radius * HOLE }
+
+/// Inner and outer radius of a ring; `ring` is fractional while zooming.
+pub fn Geometry.radii(g: Geometry, ring: f32) -> (f32, f32) { (g.edge(ring), g.edge(ring + 1.0)) }
+
+pub fn Geometry.edge(g: Geometry, ring: f32) -> f32 {
+    let r = std.f32.clamp(ring, 0.0, g.rings.to_f32())
+    let i = std.num.min<u64>(r.to_u64(), g.rings - 1u64)
+    let inner = g.edges[i]
+    (inner + (g.edges[i + 1u64] - inner) * (r - i.to_f32())) * g.radius
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hit {
+    None
+    Center
+    Sector { item: Item }
+}
+
+pub fn hit(g: Geometry, l: Layout, x: f32, y: f32) -> Hit {
+    let dx = x - g.cx
+    let dy = y - g.cy
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    if dist > g.radius { return .None }
+    if dist <= g.hole() { return .Center }
+    let ring: u64 = 0u64
+    while ring < g.rings && dist > g.edges[ring + 1u64] * g.radius { ring += 1u64 }
+    if ring >= l.rings.len() { return .None }
+    let angle = std.f32.rem_euclid(std.f32.atan2(dx, -dy), std.f32.TAU)
+    let lo: u64 = 0u64
+    let hi = l.rings[ring].len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if l.rings[ring][mid].a1 <= angle { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < l.rings[ring].len() && angle >= l.rings[ring][lo].a0 {
+        .Sector { item: l.rings[ring][lo].item }
+    } else {
+        .None
+    }
+}
+
+/// The move from one layout to the next when the center folder changes.
+pub struct Zoom {
+    pub from: Layout
+    pub start_ns: u64
+    pub inward: bool
+}
+
+/// Eased progress, or `None` once the zoom is over.
+pub fn Zoom.progress(z: Zoom, now_ns: u64) -> Option<f32> {
+    let gone = std.u64.saturating_sub(now_ns, z.start_ns)
+    if gone >= ZOOM_NS { return .None }
+    let left = 1.0 - gone.to_f32() / ZOOM_NS.to_f32()
+    .Some(1.0 - left * left * left)
+}
+
+// ---------------------------------------------------------------- triangles
+
+/// Every sector at rest.
+pub fn mesh(g: Geometry, l: Layout) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = []
+    for r in 0u64..l.rings.len() {
+        let (r0, r1) = g.radii(r.to_f32())
+        for i in 0u64..l.rings[r].len() {
+            let s = l.rings[r][i]
+            wedge(mut out, g, r0, r1, s.a0, s.a1, s.color)
+        }
+    }
+    out
+}
+
+/// Sectors on their way from `z.from` to `l`, `t` of the way there. One present in both layouts
+/// travels; the others fade in with the ring they belong to.
+pub fn zoom_mesh(g: Geometry, l: Layout, z: Zoom, t: f32) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = []
+    let shift = if z.inward { 1.0 - t } else { t - 1.0 }
+    for r in 0u64..l.rings.len() {
+        for i in 0u64..l.rings[r].len() {
+            let s = l.rings[r][i]
+            let ring = r.to_f32() + shift
+            let a0 = s.a0
+            let a1 = s.a1
+            let color = ui.Color.scale_alpha(s.color, t)
+            if s.item is .Node { id } {
+                if z.from.locate(id) is .Some(was) {
+                    let (from_ring, from) = was
+                    ring = std.f32.lerp(from_ring.to_f32(), r.to_f32(), t)
+                    a0 = std.f32.lerp(from.a0, s.a0, t)
+                    a1 = std.f32.lerp(from.a1, s.a1, t)
+                    color = ui.Color.mix_srgb(from.color, s.color, t)
+                }
+            }
+            if ring > -0.5 {
+                let (r0, r1) = g.radii(std.f32.max(ring, 0.0))
+                wedge(mut out, g, r0, r1, a0, a1, color)
+            }
+        }
+    }
+    out
+}
+
+/// The lit sector under the pointer: brighter, with a white outline.
+pub fn hover_mesh(g: Geometry, l: Layout, item: Item) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = []
+    let .Some(found) = l.find(item) else { return out }
+    let (ring, s) = found
+    let (r0, r1) = g.radii(ring.to_f32())
+    wedge(mut out, g, r0, r1, s.a0, s.a1, diskitude.palette.hovered(s.color))
+    let line = ui.Color.with_alpha(diskitude.palette.white(), 0.9)
+    let half: f32 = 0.8
+    band(mut out, g, r1 - half, r1 + half, s.a0, s.a1, s.a0, s.a1, line)
+    band(mut out, g, r0 - half, r0 + half, s.a0, s.a1, s.a0, s.a1, line)
+    if (s.a1 - s.a0) < 6.28 {
+        spoke(mut out, g, r0, r1, s.a0, half * 2.0, line)
+        spoke(mut out, g, r0, r1, s.a1, half * 2.0, line)
+    }
+    out
+}
+
+/// A ring segment of the given width, centered on radius `r`.
+pub fn arc_mesh(g: Geometry, r: f32, width: f32, a0: f32, a1: f32, color: ui.Color) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = []
+    band(mut out, g, r - width * 0.5, r + width * 0.5, a0, a1, a0, a1, color)
+    out
+}
+
+/// One sector, with a gap of constant width to its neighbours. The gap is left out of the shape
+/// rather than painted over it, which halves the triangles.
+priv fn wedge(mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32, a0: f32, a1: f32, color: ui.Color) {
+    let sweep = a1 - a0
+    if r1 - r0 < 1.5 || sweep <= 0.0001 { return }
+    let inner = r0 + GAP
+    let outer = r1 - GAP
+    // Below two points wide, a sector is a plain spoke: gaps would eat it.
+    if sweep * inner < 2.0 {
+        spoke(mut out, g, inner, outer, (a0 + a1) * 0.5, std.f32.clamp(sweep * (inner + outer) * 0.5, 0.75, 2.0), color)
+        return
+    }
+    // A full circle has no neighbour to keep away from.
+    let gap: f32 = if sweep * r0 >= 3.0 && sweep < 6.283 { GAP } else { 0.0 }
+    band(mut out, g, inner, outer, a0 + gap / inner, a1 - gap / inner, a0 + gap / outer, a1 - gap / outer, color)
+}
+
+/// The area between two arcs; each arc has its own angles.
+priv fn band(
+    mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32,
+    in0: f32, in1: f32, out0: f32, out1: f32, color: ui.Color,
+) {
+    let steps = std.num.max<u64>(std.f32.ceil((out1 - out0) / ARC_STEP).to_u64(), 1u64)
+    let p = at(g, r0, in0)
+    let q = at(g, r1, out0)
+    for i in 1u64..=steps {
+        let f = i.to_f32() / steps.to_f32()
+        let p2 = at(g, r0, std.f32.lerp(in0, in1, f))
+        let q2 = at(g, r1, std.f32.lerp(out0, out1, f))
+        quad(mut out, p, q, q2, p2, color, i > 1u64, i < steps)
+        p = p2
+        q = q2
+    }
+}
+
+/// A straight line along a radius.
+priv fn spoke(mut out: Vec<ui.engine.TriInst>, g: Geometry, r0: f32, r1: f32, angle: f32, width: f32, color: ui.Color) {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let dx = cos * width * 0.5
+    let dy = sin * width * 0.5
+    let (px, py) = at(g, r0, angle)
+    let (qx, qy) = at(g, r1, angle)
+    quad(mut out, (px - dx, py - dy), (qx - dx, qy - dy), (qx + dx, qy + dy), (px + dx, py + dy), color, false, false)
+}
+
+priv fn at(g: Geometry, r: f32, angle: f32) -> (f32, f32) {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    (g.cx + r * sin, g.cy - r * cos)
+}
+
+/// Two triangles for the corners `a b c d`. `after` and `before` tell that the sides `ab` and `cd`
+/// touch another quad of the same shape: such sides are drawn hard, and overlap by a hair, because
+/// the GPU's rounding would leave stray empty pixels between edges that merely touch.
+priv fn quad(
+    mut out: Vec<ui.engine.TriInst>, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32),
+    color: ui.Color, after: bool, before: bool,
+) {
+    let (a1, b1) = if after { nudge(a, b, c) } else { (a, b) }
+    let (a2, c2) = nudge(a, c, d)
+    let first: u32 = if after { ui.engine.TRI_SHARP_AB } else { 0u32 }
+    let last: u32 = if before { ui.engine.TRI_SHARP_BC } else { 0u32 }
+    tri(mut out, a1, b1, c, color, first | ui.engine.TRI_SHARP_CA)
+    tri(mut out, a2, c2, d, color, last | ui.engine.TRI_SHARP_AB)
+}
+
+/// The side `a b`, moved a hair away from `inside`.
+priv fn nudge(a: (f32, f32), b: (f32, f32), inside: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+    let nx = b.1 - a.1
+    let ny = a.0 - b.0
+    let len = std.f32.sqrt(nx * nx + ny * ny)
+    if len < 0.001 { return (a, b) }
+    let toward = nx * (inside.0 - a.0) + ny * (inside.1 - a.1)
+    let k = (if toward > 0.0 { -0.02 } else { 0.02 }) / len
+    ((a.0 + nx * k, a.1 + ny * k), (b.0 + nx * k, b.1 + ny * k))
+}
+
+priv fn tri(mut out: Vec<ui.engine.TriInst>, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: ui.Color, flags: u32) {
+    out.push(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, color, color, color, 1.0, ui.engine.NO_CLIP, flags))
+}

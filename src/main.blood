@@ -1,0 +1,68 @@
+/// `diskitude-blood [FOLDER]`: opens the window, and scans FOLDER at once if given.
+namespace diskitude
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, diskitude.os.Os, ui.WindowHost, std.tasks.PoolTasks } {
+        let core = diskitude.scan.Core.new()
+        let code = scope {
+            let scans = fork { diskitude.scan.work(core) }
+            let updates = fork { diskitude.update.work(core) }
+            let code = window(core)
+            core.shut()
+            // A download or a blocked network folder must not keep the program alive.
+            diskitude.os.Os.exit(code.to_i32())
+            let _ = std.tasks.Task.join(move scans)
+            let _ = std.tasks.Task.join(move updates)
+            code
+        }
+        core.release()
+        code
+    }
+}
+
+priv fn window(core: diskitude.scan.Core) -> u8 needs { diskitude.os.Os, ui.WindowHost, std.sys.Env } {
+    let r = ui.app.Runner.open<ui.app.Main, diskitude.app.Msg>()
+    defer r.close()
+    let a = diskitude.app.App.new()
+    if std.sys.Env.arg(0u64) is .Some(path) && !path.is_empty() && !path.starts_with("-") { a.scan(core, path) }
+    let _ = a.sync(core)
+
+    let host: u64 = 0u64
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: a.w, h: a.h }, min: .Some(ui.Size { w: 640.0, h: 480.0 }) }
+    }
+    while r.next(
+        mut a,
+        { a, mut sh =>
+            sh.window_with(ui.app.MAIN, a.title(), spec)
+            if a.is_animating() { sh.frame() }
+            // Turns the scan indicator while no progress is known.
+            if a.chart && a.scanning { sh.every("spin", std.time.millis(33), diskitude.app.Msg.Tick) }
+        },
+        { _id, a, mut v => diskitude.view.draw(a, mut v) },
+        { mut a, move msg, mut _cmds => diskitude.app.update(mut a, core, msg, host) },
+    ) {
+        a.now_ns = std.perf.now_ns()
+        if host == 0u64 {
+            host = r.window_handle(ui.app.MAIN)
+            if host != 0u64 {
+                core.host.store(host, .Relaxed)
+                diskitude.os.Os.attach(host)
+            }
+        }
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 1.0 && info.h > 1.0 {
+            a.w = info.w
+            a.h = info.h
+        }
+        let chosen = diskitude.os.take_path()
+        if !chosen.is_empty() { a.scan(core, chosen) }
+        if diskitude.os.Os.take_back() { diskitude.app.update(mut a, core, .Up, host) }
+        if a.sync(core) || a.is_animating() { r.invalidate(ui.app.MAIN) }
+        if r.take_slot(0u64) is .Some(slot) {
+            let _ = slot.sh.set_cursor(diskitude.view.cursor(a, slot.session.scene.hovered()))
+            r.restore_slot(0u64, move slot)
+        }
+        if a.installed && diskitude.os.Os.relaunch(if a.chart { a.root } else { "" }, false) { diskitude.os.Os.exit(0i32) }
+    }
+    if r.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+}

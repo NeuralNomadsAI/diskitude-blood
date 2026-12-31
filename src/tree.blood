@@ -1,0 +1,304 @@
+/// The scanned files and folders: one flat array of 48-byte nodes and one array of name bytes.
+/// Children form a linked list (`first`, then `next`), so a node costs no allocation of its own.
+/// A parent always comes before its children, which lets one backward pass total every folder.
+namespace diskitude.tree
+
+pub const NONE: u32 = 0xFFFF_FFFFu32
+pub const ROOT: u32 = 0u32
+
+priv const DIR: u16 = 1u16
+priv const GONE: u16 = 2u16
+
+@derive(Copy)
+pub struct Node {
+    /// Bytes of the file itself; for a folder, bytes not described by its children.
+    pub own: u64
+    /// Bytes of the whole subtree.
+    pub size: u64
+    pub files: u32
+    pub parent: u32
+    pub first: u32 = NONE
+    pub next: u32 = NONE
+    /// 32-bit offsets are enough for 4 GB of names, some 200 million files.
+    priv name_off: u32 = 0u32
+    priv name_len: u16 = 0u16
+    priv flags: u16 = 0u16
+}
+
+pub fn Node.is_dir(n: Node) -> bool { (n.flags & DIR) != 0u16 }
+
+pub struct Tree {
+    pub root: str
+    /// Grows with every change, across `replace` too, so the view knows when to lay out again.
+    pub version: u64 = 1u64
+    /// Grows when `replace` gives every node a new number.
+    pub epoch: u64 = 0u64
+    priv nodes: Vec<Node> = []
+    priv names: Vec<u8> = []
+}
+
+/// What a live update did.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    None
+    Updated
+    /// A folder nobody has listed yet.
+    NewDir { id: u32 }
+}
+
+pub fn Tree.new(root: str) -> Tree {
+    let t = Tree { root: root.clone() }
+    t.nodes.push(Node { own: 0u64, size: 0u64, files: 0u32, parent: NONE, flags: DIR })
+    t
+}
+
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+pub fn Tree.len(t: Tree) -> u64 { t.nodes.len() }
+
+pub fn Tree.name(t: Tree, id: u32) -> [u8] {
+    let n = t.nodes[id.to_u64()]
+    let from = n.name_off.to_u64()
+    t.names.view_of()[from..from + n.name_len.to_u64()]
+}
+
+/// False once the node or any folder above it was deleted.
+pub fn Tree.is_valid(t: Tree, id: u32) -> bool {
+    if id.to_u64() >= t.nodes.len() { return false }
+    let cur = id
+    while cur != NONE {
+        let n = t.nodes[cur.to_u64()]
+        if (n.flags & GONE) != 0u16 { return false }
+        cur = n.parent
+    }
+    true
+}
+
+pub fn Tree.is_within(t: Tree, id: u32, ancestor: u32) -> bool {
+    let cur = id
+    while cur != NONE {
+        if cur == ancestor { return true }
+        cur = t.nodes[cur.to_u64()].parent
+    }
+    false
+}
+
+/// Adds a child without touching any total. Finish with `total` (bulk) or `credit` (one batch).
+pub fn Tree.add(mut t: Tree, parent: u32, name: [u8], dir: bool, own: u64) -> u32 {
+    let id = t.nodes.len().to_u32()
+    let p = parent.to_u64()
+    let len = std.num.min<u64>(name.len, 65535u64)
+    let node = Node {
+        own
+        size: own
+        files: if dir { 0u32 } else { 1u32 }
+        parent
+        next: t.nodes[p].first
+        name_off: t.names.len().to_u32()
+        name_len: len.to_u16()
+        flags: if dir { DIR } else { 0u16 }
+    }
+    t.names.push_bytes(name[0u64..len])
+    t.nodes.push(node)
+    t.nodes[p].first = id
+    id
+}
+
+pub fn Tree.set_own(mut t: Tree, id: u32, own: u64) { t.nodes[id.to_u64()].own = own }
+
+/// Totals every folder from its children.
+pub fn Tree.total(mut t: Tree) {
+    let n = t.nodes.len()
+    for i in 0u64..n {
+        let own = t.nodes[i].own
+        t.nodes[i].size = own
+        if t.nodes[i].is_dir() { t.nodes[i].files = 0u32 }
+    }
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        let c = t.nodes[i]
+        let p = c.parent.to_u64()
+        t.nodes[p].size = std.u64.saturating_add(t.nodes[p].size, c.size)
+        t.nodes[p].files += c.files
+    }
+    t.version += 1u64
+}
+
+/// Adds bytes and files to `id` and everything above it.
+pub fn Tree.credit(mut t: Tree, id: u32, bytes: u64, files: u32) {
+    let cur = id
+    while cur != NONE {
+        let i = cur.to_u64()
+        t.nodes[i].size = std.u64.saturating_add(t.nodes[i].size, bytes)
+        t.nodes[i].files += files
+        cur = t.nodes[i].parent
+    }
+    t.version += 1u64
+}
+
+priv fn debit(mut t: Tree, id: u32, bytes: u64, files: u32) {
+    let cur = id
+    while cur != NONE {
+        let i = cur.to_u64()
+        t.nodes[i].size = std.u64.saturating_sub(t.nodes[i].size, bytes)
+        t.nodes[i].files -= std.num.min<u32>(files, t.nodes[i].files)
+        cur = t.nodes[i].parent
+    }
+}
+
+/// Takes the place of an older tree while keeping `version` growing.
+pub fn Tree.replace(mut t: Tree, move with: Tree) {
+    let version = t.version + 1u64
+    let epoch = t.epoch + 1u64
+    t = move with
+    t.version = version
+    t.epoch = epoch
+}
+
+priv fn is_sep(b: u8) -> bool { b == 47u8 || (b == 92u8 && diskitude.os.WINDOWS()) }
+
+/// Windows names differ by more than case; elsewhere every byte counts.
+pub fn same_name(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    if !diskitude.os.WINDOWS() { return std.bytes.eq(a, b) }
+    for i in 0u64..a.len {
+        if a[i] != b[i] && std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+pub fn Tree.child(t: Tree, parent: u32, name: [u8]) -> u32 {
+    let c = t.nodes[parent.to_u64()].first
+    while c != NONE {
+        if same_name(t.name(c), name) { return c }
+        c = t.nodes[c.to_u64()].next
+    }
+    NONE
+}
+
+/// The next component of a relative path at or after `at`, as a byte range; empty at the end.
+pub fn component(rel: [u8], at: u64) -> (u64, u64) {
+    let from = at
+    while from < rel.len && is_sep(rel[from]) { from += 1u64 }
+    let to = from
+    while to < rel.len && !is_sep(rel[to]) { to += 1u64 }
+    (from, to)
+}
+
+pub fn Tree.find(t: Tree, rel: [u8]) -> u32 {
+    let cur = ROOT
+    let (from, to) = component(rel, 0u64)
+    while to > from && cur != NONE {
+        cur = t.child(cur, rel[from..to])
+        let (f, e) = component(rel, to)
+        from = f
+        to = e
+    }
+    cur
+}
+
+/// Records that `rel` exists with this size, creating the folders above it if needed.
+pub fn Tree.upsert(mut t: Tree, rel: [u8], dir: bool, own: u64) -> Change {
+    let cur = ROOT
+    let (from, to) = component(rel, 0u64)
+    while to > from {
+        let (next_from, next_to) = component(rel, to)
+        let leaf = next_to == next_from
+        let found = t.child(cur, rel[from..to])
+        if found == NONE {
+            let is_dir = !leaf || dir
+            let id = t.add(cur, rel[from..to], is_dir, if is_dir { 0u64 } else { own })
+            if is_dir {
+                // Listing this folder brings in the rest of `rel` too.
+                t.version += 1u64
+                return .NewDir { id }
+            }
+            t.credit(cur, own, 1u32)
+            return .Updated
+        }
+        if leaf {
+            let n = t.nodes[found.to_u64()]
+            if n.is_dir() != dir {
+                t.remove(found)
+                return t.upsert(rel, dir, own)
+            }
+            if dir || n.own == own { return .None }
+            debit(mut t, found, n.own, 0u32)
+            t.nodes[found.to_u64()].own = own
+            t.credit(found, own, 0u32)
+            return .Updated
+        }
+        cur = found
+        from = next_from
+        to = next_to
+    }
+    .None
+}
+
+/// Unlinks `id` and takes its bytes off every folder above.
+pub fn Tree.remove(mut t: Tree, id: u32) {
+    if id == ROOT || !t.is_valid(id) { return }
+    let n = t.nodes[id.to_u64()]
+    let p = n.parent.to_u64()
+    if t.nodes[p].first == id {
+        t.nodes[p].first = n.next
+    } else {
+        let c = t.nodes[p].first
+        while t.nodes[c.to_u64()].next != id { c = t.nodes[c.to_u64()].next }
+        t.nodes[c.to_u64()].next = n.next
+    }
+    t.nodes[id.to_u64()].flags = n.flags | GONE
+    debit(mut t, n.parent, n.size, n.files)
+    t.version += 1u64
+}
+
+/// The full path of `id`, as the bytes the system uses.
+pub fn Tree.path(t: Tree, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(t.root)
+    if id == ROOT { return out }
+    if !out.is_empty() && !is_sep(out[out.len() - 1u64]) { out.push(if diskitude.os.WINDOWS() { 92u8 } else { 47u8 }) }
+    out.push_bytes(t.rel(id))
+    out
+}
+
+/// The path of `id` below the root, as `find` reads it.
+pub fn Tree.rel(t: Tree, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let chain = t.ancestry(id)
+    for i in 1u64..chain.len() {
+        if i > 1u64 { out.push(if diskitude.os.WINDOWS() { 92u8 } else { 47u8 }) }
+        out.push_bytes(t.name(chain[i]))
+    }
+    out
+}
+
+/// From the root down to `id`, both included.
+pub fn Tree.ancestry(t: Tree, id: u32) -> Vec<u32> {
+    let up: Vec<u32> = []
+    let cur = id
+    while cur != NONE {
+        up.push(cur)
+        cur = t.nodes[cur.to_u64()].parent
+    }
+    let down: Vec<u32> = []
+    let i = up.len()
+    while i > 0u64 {
+        i -= 1u64
+        down.push(up[i])
+    }
+    down
+}
+
+/// The name to show; the root goes by its last component (`C:\` stays `C:\`).
+pub fn Tree.label(t: Tree, id: u32) -> str {
+    if id != ROOT { return std.text.from_utf8_lossy(t.name(id)) }
+    let r = std.bytes.of_str(t.root)
+    let to = r.len()
+    while to > 0u64 && is_sep(r[to - 1u64]) { to -= 1u64 }
+    let from = to
+    while from > 0u64 && !is_sep(r[from - 1u64]) { from -= 1u64 }
+    if from == 0u64 { return t.root.clone() }
+    std.text.from_utf8_lossy(r.view_of()[from..to])
+}

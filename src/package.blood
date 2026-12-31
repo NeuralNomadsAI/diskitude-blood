@@ -1,0 +1,37 @@
+/// diskitude-blood: a live sunburst of what fills a disk.
+Package {
+    name: "diskitude"
+    version: "0.1.0"
+    entry: "diskitude.main"
+    caps: [.Env, .Scheduler]
+    windows: Windows {
+        icon: "icon.ico"
+        product: "diskitude-blood"
+        description: "diskitude-blood"
+        copyright: "MIT License"
+    }
+    ffi: Ffi {
+        symbols: ["dk_*"]
+        windows: Link {
+            c_sources: ["native/win.c"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["shell32", "comctl32", "ole32", "uuid", "user32", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            c_flags: ["-std=c23", "-O2", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "CoreServices"]
+        }
+        linux: Link {
+            c_sources: ["native/linux.c"]
+            c_flags: ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+            ld_flags: ["-pthread"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

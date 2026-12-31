@@ -1,0 +1,320 @@
+/// The background side: scanning a folder, then keeping it up to date. The window thread and the
+/// workers meet in one place, `Core.hub`.
+namespace diskitude.scan
+
+/// State of the self-update.
+@derive(Eq)
+pub enum Update {
+    None
+    Available { version: str }
+    Downloading { percent: u64 }
+    Installed
+}
+
+/// Everything the workers know and the window shows.
+pub struct Hub {
+    /// Grows with every change, so the window knows when to look.
+    pub rev: u64 = 1u64
+    pub tree: diskitude.tree.Tree
+    pub scanning: bool = false
+    pub files: u64 = 0u64
+    pub bytes: u64 = 0u64
+    /// Progress, or 0 when the end is unknown.
+    pub permille: u64 = 0u64
+    /// Bytes used on the volume when a whole volume is scanned, else 0.
+    pub used: u64 = 0u64
+    pub current: str = ""
+    /// How the last scan went.
+    pub method: str = ""
+    pub elapsed_ms: u64 = 0u64
+    /// NTFS would have scanned faster with administrator rights.
+    pub needs_admin: bool = false
+    pub live: bool = false
+    pub events: u64 = 0u64
+    pub disk_free: u64 = 0u64
+    pub disk_total: u64 = 0u64
+    pub error: str = ""
+    pub update: Update = .None
+    /// Hard-linked files already counted.
+    priv links: Set<u64> = Set.new()
+}
+
+pub struct Job { pub gen: u64, pub root: str }
+
+pub struct Core {
+    pub hub: std.sync.Mutex<Hub>
+    /// Number of the current scan. A worker holding an older number stops and stays silent.
+    pub gen: std.sync.Atomic<u64>
+    /// The window to wake, 0 before it opens.
+    pub host: std.sync.Atomic<u64>
+    pub jobs: std.sync.Channel<Job>
+    /// The user accepted the update on offer.
+    pub installs: std.sync.Channel<bool>
+    priv woke_ns: std.sync.Atomic<u64>
+}
+
+pub fn Core.new() -> Core {
+    Core {
+        hub: std.sync.Mutex.new(Hub { tree: diskitude.tree.Tree.new("") })
+        gen: std.sync.Atomic.new(0u64)
+        host: std.sync.Atomic.new(0u64)
+        jobs: std.sync.Channel.unbounded<Job>()
+        installs: std.sync.Channel.unbounded<bool>()
+        woke_ns: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Tells every worker to stop.
+pub fn Core.shut(core: Core) {
+    let _ = core.gen.fetch_add(1u64, .AcqRel)
+    core.jobs.close()
+    core.installs.close()
+}
+
+pub fn Core.release(move core: Core) {
+    let Core { hub, jobs, installs, .. } = move core
+    let _ = std.sync.Mutex.into_inner(move hub)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move installs)
+}
+
+pub fn Core.is_live(core: Core, gen: u64) -> bool { core.gen.load(.Acquire) == gen }
+
+pub fn Core.wake(core: Core) needs { diskitude.os.Os } { diskitude.os.Os.wake(core.host.load(.Relaxed)) }
+
+/// Changes the hub on behalf of scan `gen`, unless it was cancelled, and wakes the window at
+/// most every 35 ms.
+pub fn Core.report(core: Core, gen: u64, change: |mut Hub| -> ()) needs { diskitude.os.Os } {
+    core.hub.with { mut h =>
+        if core.is_live(gen) {
+            change(mut h)
+            h.rev += 1u64
+        }
+    }
+    let now = std.perf.now_ns()
+    let last = core.woke_ns.load(.Relaxed)
+    if now - std.num.min<u64>(last, now) >= 35_000_000u64 {
+        let (_, won) = core.woke_ns.compare_exchange(last, now, .Relaxed, .Relaxed)
+        if won { core.wake() }
+    }
+}
+
+/// Starts scanning `path` in place of whatever is shown. Called by the window.
+pub fn start(core: Core, path: str) needs { diskitude.os.Os } {
+    let root = diskitude.os.absolute(path)
+    let free = diskitude.os.Os.disk_free(root)
+    let total = diskitude.os.Os.disk_total(root)
+    let whole = diskitude.os.Os.is_volume_root(root)
+    let gen = core.hub.with { mut h =>
+        let version = h.tree.version
+        let epoch = h.tree.epoch
+        let update = std.mem.replace(mut h.update, .None)
+        let rev = h.rev + 1u64
+        h = Hub {
+            tree: diskitude.tree.Tree.new(root)
+            rev
+            scanning: true
+            disk_free: free
+            disk_total: total
+            used: if whole { total - std.num.min<u64>(free, total) } else { 0u64 }
+            update: move update
+        }
+        h.tree.version = version + 1u64
+        h.tree.epoch = epoch + 1u64
+        core.gen.fetch_add(1u64, .AcqRel) + 1u64
+    }
+    let _ = core.jobs.try_send(Job { gen, root })
+}
+
+/// Stops scanning or watching, keeping what was found.
+pub fn stop(core: Core) {
+    core.hub.with { mut h =>
+        let _ = core.gen.fetch_add(1u64, .AcqRel)
+        h.scanning = false
+        h.live = false
+        h.rev += 1u64
+    }
+}
+
+/// The scan worker: one job at a time, until the window closes.
+pub fn work(core: Core) needs { diskitude.os.Os, std.tasks.Tasks } {
+    loop {
+        let job = core.jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        if core.is_live(job.gen) { run(core, job) }
+    }
+}
+
+pub fn run(core: Core, job: Job) needs { diskitude.os.Os, std.tasks.Tasks } {
+    let begin = std.perf.now_ns()
+    let fs = diskitude.os.fs_name(job.root)
+    let method = if fs.is_empty() { "Folder walk" } else { "$fs walk" }
+    let needs_admin = false
+    if fs == "NTFS" && diskitude.os.WINDOWS() {
+        match diskitude.mft.scan(core, job.gen, job.root) {
+            .Cancelled => return
+            .Done => method = "NTFS MFT"
+            .Denied => needs_admin = true
+            .Failed => ()
+        }
+    }
+    if method != "NTFS MFT" {
+        if diskitude.os.Os.kind(job.root) != diskitude.os.DIR {
+            core.report(job.gen) { mut h =>
+                h.scanning = false
+                h.error = "Cannot read ${job.root}"
+            }
+            core.wake()
+            return
+        }
+        core.report(job.gen) { mut h =>
+            h.tree.replace(diskitude.tree.Tree.new(job.root))
+            h.files = 0u64
+            h.bytes = 0u64
+            h.permille = 0u64
+        }
+        walk(core, job.gen, diskitude.tree.ROOT)
+    }
+    // Watch before announcing the end, so no change falls in between.
+    let watch = diskitude.os.Os.watch_open(job.root)
+    core.report(job.gen) { mut h =>
+        h.scanning = false
+        h.permille = 1000u64
+        h.method = method.clone()
+        h.needs_admin = needs_admin
+        h.elapsed_ms = (std.perf.now_ns() - begin) / 1_000_000u64
+        h.live = watch != 0u64
+    }
+    core.wake()
+    if watch != 0u64 {
+        follow(core, job, watch)
+        diskitude.os.Os.watch_close(watch)
+    }
+}
+
+// ---------------------------------------------------------------- listing folders in parallel
+
+/// Lists `start` and everything below it with one worker per processor.
+pub fn walk(core: Core, gen: u64, start: u32) needs { diskitude.os.Os, std.tasks.Tasks } {
+    let top = core.hub.with { mut h => h.tree.path(start) }
+    let dev = diskitude.os.Os.root_dev(top)
+    let queue = std.sync.Channel.unbounded<u32>()
+    // Folders queued or being listed; the worker that brings it to zero closes the queue.
+    let left = std.sync.Atomic.new(1u64)
+    let _ = queue.try_send(start)
+    let workers = std.num.clamp<u64>(std.tasks.Tasks.width(), 4u64, 16u64)
+    std.tasks.for_n_unordered(workers, workers, { _i =>
+        let buf = std.Vec.zeroed_u8(131_072u64)
+        loop {
+            let id = queue.recv() catch { std.sync.ChannelClosed {} => break }
+            if core.is_live(gen) { list(core, gen, id, dev, mut buf, queue, left) }
+            if left.fetch_sub(1u64, .AcqRel) == 1u64 { queue.close() }
+        }
+    })
+    std.sync.Channel.release(move queue)
+}
+
+priv fn list(
+    core: Core, gen: u64, id: u32, dev: u64, mut buf: Vec<u8>,
+    queue: std.sync.Channel<u32>, left: std.sync.Atomic<u64>,
+) needs { diskitude.os.Os } {
+    let path = core.hub.with { mut h => h.tree.path(id) }
+    let dir = diskitude.os.Os.dir_open(path, dev)
+    if dir == 0u64 { return }
+    loop {
+        let n = diskitude.os.Os.dir_next(dir, mut buf)
+        if n == 0u64 { break }
+        let folders: Vec<u32> = []
+        core.report(gen) { mut h =>
+            absorb(mut h, id, buf.view_of()[0u64..n], mut folders)
+            h.current = std.text.from_utf8_lossy(path)
+        }
+        let _ = left.fetch_add(folders.len(), .AcqRel)
+        for f in folders { let _ = queue.try_send(f) }
+    }
+    diskitude.os.Os.dir_close(dir)
+}
+
+/// Adds listing records to folder `id`, noting the folders among them.
+priv fn absorb(mut h: Hub, id: u32, records: [u8], mut folders: Vec<u32>) {
+    let at: u64 = 0u64
+    let bytes: u64 = 0u64
+    let files: u32 = 0u32
+    while at < records.len {
+        let size = std.bytes.load_u64_le(records, at)
+        let link = std.bytes.load_u64_le(records, at + 8u64)
+        let len = std.bytes.load_u16_le(records, at + 16u64).to_u64()
+        let dir = records[at + 18u64] != 0u8
+        let name = records[at + diskitude.os.RECORD_HEAD..at + diskitude.os.RECORD_HEAD + len]
+        if link != 0u64 && !h.links.insert(link) { size = 0u64 }
+        let child = h.tree.add(id, name, dir, size)
+        if dir {
+            folders.push(child)
+        } else {
+            bytes += size
+            files += 1u32
+        }
+        at += diskitude.os.RECORD_HEAD + len
+    }
+    h.tree.credit(id, bytes, files)
+    h.files += files.to_u64()
+    h.bytes += bytes
+    if h.scanning && h.used > 0u64 {
+        h.permille = std.num.clamp<u64>((h.bytes.to_f64() * 1000.0 / h.used.to_f64()).to_u64(), 1u64, 990u64)
+    }
+}
+
+// ---------------------------------------------------------------- live changes
+
+priv struct Touched { rel: Vec<u8>, kind: u32, size: u64 }
+
+priv fn follow(core: Core, job: Job, watch: u64) needs { diskitude.os.Os, std.tasks.Tasks } {
+    let buf = std.Vec.zeroed_u8(262_144u64)
+    while core.is_live(job.gen) {
+        let n = diskitude.os.Os.watch_next(watch, 250u32, mut buf)
+        if n == 0u64 { continue }
+        // Look at each path once, outside the lock.
+        let seen: Set<str> = Set.new()
+        let touched: Vec<Touched> = []
+        diskitude.os.for_each_path(buf.view_of()[0u64..n]) { rel =>
+            if seen.insert(std.text.from_utf8_lossy(rel)) { touched.push(Touched { rel: rel.to_vec(), kind: 0u32, size: 0u64 }) }
+        }
+        for i in 0u64..touched.len() {
+            let path = std.bytes.of_str(job.root)
+            if path[path.len() - 1u64] != 92u8 && path[path.len() - 1u64] != 47u8 {
+                path.push(if diskitude.os.WINDOWS() { 92u8 } else { 47u8 })
+            }
+            path.push_bytes(touched[i].rel)
+            touched[i].kind = diskitude.os.Os.kind(path)
+            touched[i].size = diskitude.os.Os.size(path)
+        }
+        let fresh: Vec<u32> = []
+        core.hub.with { mut h =>
+            if core.is_live(job.gen) {
+                let changes: u64 = 0u64
+                for t in touched {
+                    let change = if t.kind == diskitude.os.MISSING {
+                        let id = h.tree.find(t.rel)
+                        if id == diskitude.tree.NONE || id == diskitude.tree.ROOT {
+                            diskitude.tree.Change.None
+                        } else {
+                            h.tree.remove(id)
+                            diskitude.tree.Change.Updated
+                        }
+                    } else {
+                        h.tree.upsert(t.rel, t.kind == diskitude.os.DIR, t.size)
+                    }
+                    if change is .NewDir { id } { fresh.push(id) }
+                    if !(change is .None) { changes += 1u64 }
+                }
+                if changes > 0u64 {
+                    h.events += changes
+                    h.rev += 1u64
+                }
+            }
+        }
+        for id in fresh { walk(core, job.gen, id) }
+        core.wake()
+        // Let a burst of writes gather into one update.
+        diskitude.os.Os.sleep(80u32)
+    }
+}

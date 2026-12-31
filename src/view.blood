@@ -1,0 +1,354 @@
+/// Draws an `App`.
+namespace diskitude.view
+
+priv const MENU_W: f32 = 220.0
+priv const CARD_W: f32 = 440.0
+
+priv fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face, explicit_face: true } }
+priv fn f_ui() -> ui.Font { font(12.5, ui.FACE_MEDIUM) }
+priv fn f_text() -> ui.Font { font(12.5, ui.FACE_REGULAR) }
+priv fn f_small() -> ui.Font { font(11.5, ui.FACE_REGULAR) }
+
+priv fn text(mut v: ui.View<diskitude.app.Msg>, key: str, s: str, f: ui.Font, color: ui.Color) {
+    v.text(key, s, v.style(ui.Style { font: f, color: .Some(color) }))
+}
+
+priv fn line(mut v: ui.View<diskitude.app.Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(diskitude.palette.border()) }) })
+}
+
+priv fn button(mut v: ui.View<diskitude.app.Msg>, key: str, label: str, h: f32, primary: bool, msg: diskitude.app.Msg) {
+    let style = v.style(ui.Style {
+        pad: ui.Insets { left: h * 0.36, right: h * 0.36 }
+        radius: h * 0.22
+        bg: .Some(if primary { diskitude.palette.accent() } else { diskitude.palette.bg() })
+        hover_bg: .Some(if primary { diskitude.palette.hovered(diskitude.palette.accent()) } else { diskitude.palette.panel_hover() })
+        border_w: if primary { 0.0 } else { 1.0 }
+        border: .Some(diskitude.palette.border())
+        color: .Some(if primary { diskitude.palette.on_accent() } else { diskitude.palette.text() })
+        font: f_ui()
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, style, msg)
+}
+
+pub fn draw(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(diskitude.palette.bg()) }) }) { mut v =>
+        let none = ui.Mods {}
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Escape, none, .Escape)
+        v.key(.Backspace, none, .Up)
+        v.key(.Left, ui.Mods { opt: true }, .Up)
+        v.key(.F { n: 5u8 }, none, .Rescan)
+        v.key(.Char { ch: 114u32 }, cmd, .Rescan)
+        v.key(.Char { ch: 111u32 }, cmd, .PickFolder)
+        if a.chart {
+            v.col("page", ui.Box { h: .Fill }) { mut v =>
+                top_bar(a, mut v)
+                stage(a, mut v)
+                status_bar(a, mut v)
+            }
+        } else {
+            start(a, mut v)
+        }
+        if a.menu is .Some(m) { menu(a, m, mut v) }
+    }
+}
+
+// ---------------------------------------------------------------- bars
+
+priv fn bar(mut v: ui.View<diskitude.app.Msg>, h: f32, gap: f32) -> ui.Box {
+    ui.Box {
+        h: .Fixed { pt: h }
+        gap
+        align: .Center
+        pad: ui.Insets { left: 12.0, right: 12.0 }
+        style: v.style(ui.Style { bg: .Some(diskitude.palette.panel()) })
+    }
+}
+
+priv fn top_bar(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    let room = v.vp().w - 24.0 - 180.0 - v.measure_text(a.badge, f_small()) - 40.0 - 90.0
+    if !a.update.is_empty() { room = room - v.measure_text(a.update, f_ui()) - 30.0 }
+    if a.needs_admin && !a.elevated { room = room - 140.0 }
+    v.row("bar", bar(mut v, diskitude.app.BAR_H - 1.0, 6.0)) { mut v =>
+        button(mut v, "open", "Open…", 28.0, false, .PickFolder)
+        button(mut v, "drives", if diskitude.os.WINDOWS() { "Drives" } else { "Places" }, 28.0, false, .Drives)
+        crumbs(a, room, mut v)
+        v.space()
+        update_control(a, mut v)
+        if a.needs_admin && !a.elevated { button(mut v, "admin", "Relaunch as Admin", 28.0, false, .Admin) }
+        badge(a, mut v)
+        if a.scanning {
+            button(mut v, "stop", "Stop", 28.0, false, .Stop)
+        } else {
+            button(mut v, "refresh", "Refresh", 28.0, false, .Rescan)
+        }
+    }
+    line(mut v, "bar-line")
+}
+
+/// The path to the center folder. When it does not fit, the middle gives way to an ellipsis.
+priv fn crumbs(a: diskitude.app.App, room: f32, mut v: ui.View<diskitude.app.Msg>) {
+    let n = a.crumbs.len()
+    if n == 0u64 { return }
+    let used = v.measure_text(a.crumbs[0u64].label, f_ui()) + 16.0
+    let first = n
+    while first > 1u64 {
+        let w = v.measure_text(a.crumbs[first - 1u64].label, f_ui()) + 26.0
+        if used + w > room && first < n { break }
+        used = used + w
+        first -= 1u64
+    }
+    v.row("crumbs", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 2.0, align: .Center }) { mut v =>
+        for i in 0u64..n {
+            if i > 0u64 && i < first { continue }
+            if i > 0u64 { text(mut v, "sep$i", if i == first && first > 1u64 { "› … ›" } else { "›" }, f_text(), diskitude.palette.weak()) }
+            let last = i + 1u64 == n
+            let style = v.style(ui.Style {
+                pad: ui.Insets { left: 6.0, right: 6.0 }
+                radius: 5.0
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(diskitude.palette.panel_hover())
+                color: .Some(if last { diskitude.palette.text() } else { diskitude.palette.weak() })
+                font: if last { f_ui() } else { f_text() }
+                text_trim: .Cap
+            })
+            v.button_box("crumb${a.crumbs[i].id}", a.crumbs[i].label, .Hug, .Fixed { pt: 26.0 }, style, diskitude.app.Msg.Go { id: a.crumbs[i].id })
+        }
+    }
+}
+
+priv fn badge(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(diskitude.palette.panel())
+        border_w: 1.0
+        border: .Some(diskitude.palette.border())
+        radius: 12.0
+    })
+    v.row("badge", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 10.0 }, style }) { mut v =>
+        let dot = if a.scanning { diskitude.palette.accent() } else if a.live { diskitude.palette.live() } else { diskitude.palette.weak() }
+        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(dot), radius: 3.5 }) })
+        text(mut v, "label", a.badge, f_small(), if a.scanning { diskitude.palette.text() } else { diskitude.palette.weak() })
+    }
+}
+
+priv fn update_control(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    if a.update.is_empty() { return }
+    if a.can_update {
+        button(mut v, "update", a.update, 28.0, false, .Update)
+    } else {
+        text(mut v, "updating", a.update, f_small(), diskitude.palette.weak())
+    }
+}
+
+priv fn status_bar(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    let mono = font(11.5, ui.FACE_MONO)
+    let room = v.vp().w - 24.0 - 24.0 - v.measure_text(a.disk, f_small())
+    let max = std.f32.max(room / std.f32.max(v.measure_text("0", mono), 1.0), 3.0).to_u64()
+    line(mut v, "status-line")
+    v.row("status", bar(mut v, diskitude.app.STATUS_H - 1.0, 12.0)) { mut v =>
+        text(mut v, "path", diskitude.fmt.ellipsize(a.status, max), mono, diskitude.palette.weak())
+        v.space()
+        text(mut v, "disk", a.disk, f_small(), diskitude.palette.weak())
+    }
+}
+
+// ---------------------------------------------------------------- chart
+
+priv fn stage(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    v.stack("stage", ui.Box { h: .Fill }) { mut v =>
+        v.stack("chart", ui.Box { h: .Fill }) { mut v => chart(a, mut v) }
+        v.on_input_masked(ui.InputMask.pointer()) { move e => pointer(a, e) }
+
+        let hole = a.geometry(a.w, a.stage().1).hole()
+        v.col("center", ui.Box { h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
+            // The hole is narrow in small windows: one character takes about 7 points.
+            let max = std.num.max<u64>((hole * 1.8 / 7.0).to_u64(), 8u64)
+            text(mut v, "size", a.center.size, font(20.0, ui.FACE_SEMIBOLD), diskitude.palette.text())
+            text(mut v, "name", diskitude.fmt.ellipsize(a.center.name, max), font(13.0, ui.FACE_MEDIUM), diskitude.palette.weak())
+            text(mut v, "detail", a.center.detail, f_small(), diskitude.palette.weak())
+        }
+        v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(14.0) }) { mut v => legend(mut v) }
+        if !a.error.is_empty() {
+            v.col("notice", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                let style = v.style(ui.Style { bg: .Some(diskitude.palette.panel()), radius: 6.0, border_w: 1.0, border: .Some(diskitude.palette.danger()) })
+                v.row("error", ui.Box { w: .Hug, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 }, style }) { mut v =>
+                    text(mut v, "error-text", a.error, f_small(), diskitude.palette.danger())
+                }
+            }
+        }
+    }
+}
+
+priv fn pointer(a: diskitude.app.App, e: ui.InputEvent) -> ui.Reply<diskitude.app.Msg> {
+    let hit = diskitude.sunburst.hit(a.geometry(e.rect.w, e.rect.h), a.layout, e.x, e.y)
+    match e.kind {
+        .Move => if hit == a.hover { .Pass } else { .Send(diskitude.app.Msg.Hover { hit }) }
+        .Leave => if a.hover is .None { .Pass } else { .Send(diskitude.app.Msg.Hover { hit: .None }) }
+        .Down { button, .. } => match button {
+            .Left => .Send(diskitude.app.Msg.Press { hit })
+            .Right => .Send(diskitude.app.Msg.Menu { hit, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            .Middle => .Pass
+        }
+        .Up { .. } => .Take
+        _ => .Pass
+    }
+}
+
+priv fn chart(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    let vp = v.vp()
+    let w = vp.w
+    let h = std.f32.max(vp.h - diskitude.app.BAR_H - diskitude.app.STATUS_H, 1.0)
+    let geo = a.geometry(w, h)
+    let disc = std.f32.max(geo.hole() - 2.0, 16.0)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(geo.cx - disc, geo.cy - disc, disc * 2.0, disc * 2.0)
+        radius: disc
+        fill: if a.hover is .Center && a.can_go_up() { diskitude.palette.panel_hover() } else { diskitude.palette.panel() }
+    })
+    if a.mesh_w == w && a.mesh_h == h { v.tris(a.mesh) } else { v.tris(diskitude.sunburst.mesh(geo, a.layout)) }
+    if a.layout.rings.is_empty() { v.tris(diskitude.sunburst.arc_mesh(geo, geo.radius * 0.85, 1.5, 0.0, std.f32.TAU, diskitude.palette.border())) }
+    if a.zoom is .None && a.hover is .Sector { item } { v.tris(diskitude.sunburst.hover_mesh(geo, a.layout, item)) }
+    if a.scanning {
+        let (from, sweep): (f32, f32) = if a.permille > 0u64 {
+            (0.0, std.f32.max(a.permille.to_f32() / 1000.0, 0.02) * std.f32.TAU)
+        } else {
+            // One turn every two seconds.
+            ((a.now_ns % 2_000_000_000u64).to_f32() / 2_000_000_000.0 * std.f32.TAU, 0.28 * std.f32.TAU)
+        }
+        v.tris(diskitude.sunburst.arc_mesh(geo, geo.hole() + 1.0, 2.5, from, from + sweep, diskitude.palette.accent()))
+    }
+}
+
+/// Which color means which share.
+priv fn legend(mut v: ui.View<diskitude.app.Msg>) {
+    let style = v.style(ui.Style { bg: .Some(diskitude.palette.panel()), radius: 6.0, border_w: 1.0, border: .Some(diskitude.palette.border()) })
+    v.col("legend", ui.Box { w: .Hug, gap: 5.0, pad: ui.Insets { left: 10.0, top: 9.0, right: 10.0, bottom: 7.0 }, style }) { mut v =>
+        v.col("rainbow", ui.Box { w: .Fixed { pt: 124.0 }, h: .Fixed { pt: 6.0 } }) { mut v =>
+            for i in 0u64..31u64 {
+                let share = diskitude.palette.SHARE_RED * std.f32.pow(diskitude.palette.SHARE_VIOLET / diskitude.palette.SHARE_RED, (i.to_f32() + 0.5) / 31.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(i.to_f32() * 4.0, 0.0, 4.0, 6.0), fill: diskitude.palette.sector(share, 0.0, true) })
+            }
+        }
+        v.row("ends", ui.Box { w: .Fixed { pt: 124.0 }, justify: .SpaceBetween }) { mut v =>
+            text(mut v, "big", "≥30%", f_small(), diskitude.palette.weak())
+            text(mut v, "small", "≤0.1%", f_small(), diskitude.palette.weak())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- start screen
+
+priv fn start(a: diskitude.app.App, mut v: ui.View<diskitude.app.Msg>) {
+    v.col("start", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+        text(mut v, "title", diskitude.app.TITLE, font(22.0, ui.FACE_SEMIBOLD), diskitude.palette.text())
+        text(mut v, "hint", "Drop a folder here or pick a location to visualize space in real time", f_text(), diskitude.palette.weak())
+        v.col("places", ui.Box { w: .Fixed { pt: CARD_W }, gap: 8.0 }) { mut v =>
+            for i in 0u64..a.quick.len() { place(a.quick[i], i, mut v) }
+        }
+        v.row("actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            button(mut v, "open", "Open folder…", 36.0, true, .PickFolder)
+            if diskitude.os.WINDOWS() && !a.elevated { button(mut v, "admin", "Relaunch as Admin", 36.0, false, .Admin) }
+            update_control(a, mut v)
+        }
+        if !a.error.is_empty() { text(mut v, "error", a.error, f_small(), diskitude.palette.danger()) }
+    }
+}
+
+priv fn place(q: diskitude.app.Quick, ix: u64, mut v: ui.View<diskitude.app.Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(diskitude.palette.panel())
+        hover_bg: .Some(diskitude.palette.panel_hover())
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(diskitude.palette.border())
+    })
+    v.col_ix(ix, ui.Box { gap: 7.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 11.0 }, style }) { mut v =>
+        v.on_click(diskitude.app.Msg.Quick { ix })
+        v.describe_label(q.label)
+        v.row("info", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            text(mut v, "label", q.label, f_ui(), diskitude.palette.text())
+            text(mut v, "detail", q.detail, f_small(), diskitude.palette.weak())
+        }
+        if q.used is .Some(used) {
+            let w = CARD_W - 28.0
+            v.col("used", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 } }) { mut v =>
+                let color = if used > 0.88 { diskitude.palette.warning() } else { diskitude.palette.accent() }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 4.0), fill: diskitude.palette.bg(), radius: 2.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w * used, 4.0), fill: color, radius: 2.0 })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- context menu
+
+priv fn menu(a: diskitude.app.App, m: diskitude.app.Menu, mut v: ui.View<diskitude.app.Msg>) {
+    let vp = v.vp()
+    let height: f32 = 210.0
+    let x = std.f32.max(std.f32.min(m.x, vp.w - MENU_W - 8.0), 8.0)
+    let y = std.f32.max(std.f32.min(m.y, vp.h - height - 8.0), 8.0)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.stack("menu-back", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: back }) { mut v =>
+        v.on_click(.CloseMenu)
+        v.on_right_click(.CloseMenu)
+        let style = v.style(ui.Style {
+            bg: .Some(diskitude.palette.panel())
+            radius: 8.0
+            border_w: 1.0
+            border: .Some(diskitude.palette.border())
+            shadow_blur: 18.0
+            shadow_dy: 6.0
+            shadow_alpha: 0.45
+        })
+        v.col("menu", ui.Box { w: .Fixed { pt: MENU_W }, gap: 2.0, pad: ui.Insets.all(6.0), style }) { mut v =>
+            v.row("head", ui.Box { justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+                text(mut v, "name", m.title, f_ui(), diskitude.palette.text())
+                text(mut v, "size", m.size, f_small(), diskitude.palette.weak())
+            }
+            line(mut v, "line1")
+            if m.can_zoom { item(mut v, "zoom", "Zoom in", false, diskitude.app.Msg.Go { id: m.id }) }
+            item(mut v, "reveal", "Show in ${diskitude.os.file_manager()}", false, .Reveal)
+            item(mut v, "open", "Open", false, .Open)
+            item(mut v, "copy", "Copy path", false, .Copy)
+            if m.id != diskitude.tree.ROOT {
+                line(mut v, "line2")
+                item(mut v, "trash", if diskitude.os.WINDOWS() { "Move to Recycle Bin" } else { "Move to Trash" }, true, .Trash)
+            }
+        }
+    }
+}
+
+priv fn item(mut v: ui.View<diskitude.app.Msg>, key: str, label: str, danger: bool, msg: diskitude.app.Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(diskitude.palette.panel_hover())
+        radius: 5.0
+        pad: ui.Insets { left: 10.0, right: 10.0 }
+        color: .Some(if danger { diskitude.palette.danger() } else { diskitude.palette.text() })
+        font: f_text()
+        text_align: .Some(.Left)
+        text_trim: .Cap
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 28.0 }, style, msg)
+}
+
+// ---------------------------------------------------------------- pointer shape
+
+/// The shape for a pointer over `control`: a hand on whatever a click acts on.
+pub fn cursor(a: diskitude.app.App, control: ui.Id) -> ui.PointerCursor {
+    let root = ui.key("root")
+    if control == root.child("menu-back") { return .Default }
+    let chart = root.child("page").child("stage").child("chart")
+    let on = if control.is_none() || control == chart {
+        match a.hover {
+            .Center => a.can_go_up()
+            .Sector { .. } => a.hover_dir
+            .None => false
+        }
+    } else {
+        true
+    }
+    if on { .Pointer } else { .Default }
+}

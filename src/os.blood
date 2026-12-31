@@ -1,0 +1,136 @@
+/// The operating system, through `native/dk.h`. Text comes back as `str`, except paths of scanned
+/// items, which stay bytes: outside Windows a file name need not be UTF-8.
+namespace diskitude.os
+
+pub shareable extern service Os {
+    fn volumes(mut out: [u8]) -> u64 = "dk_volumes"
+    fn home(mut out: [u8]) -> u64 = "dk_home"
+    fn exe_path(mut out: [u8]) -> u64 = "dk_exe_path"
+    fn absolute(path: [u8], mut out: [u8]) -> u64 = "dk_absolute"
+    fn fs_name(path: [u8], mut out: [u8]) -> u64 = "dk_fs_name"
+    fn disk_free(path: [u8]) -> u64 = "dk_disk_free"
+    fn disk_total(path: [u8]) -> u64 = "dk_disk_total"
+    fn is_volume_root(path: [u8]) -> bool = "dk_is_volume_root"
+    fn is_elevated() -> bool = "dk_is_elevated"
+    fn kind(path: [u8]) -> u32 = "dk_kind"
+    fn size(path: [u8]) -> u64 = "dk_size"
+    fn head(path: [u8], mut out: [u8]) -> u64 = "dk_head"
+
+    fn root_dev(path: [u8]) -> u64 = "dk_root_dev"
+    fn dir_open(path: [u8], root_dev: u64) -> u64 = "dk_dir_open"
+    fn dir_next(dir: u64, mut out: [u8]) -> u64 = "dk_dir_next"
+    fn dir_close(dir: u64) = "dk_dir_close"
+
+    fn vol_open(drive: u32) -> u64 = "dk_vol_open"
+    fn vol_info(vol: u64, field: u32) -> u64 = "dk_vol_info"
+    fn vol_record(vol: u64, number: u64, mut out: [u8]) -> u64 = "dk_vol_record"
+    fn vol_read(vol: u64, offset: u64, mut out: [u8]) -> u64 = "dk_vol_read"
+    fn vol_close(vol: u64) = "dk_vol_close"
+
+    fn watch_open(path: [u8]) -> u64 = "dk_watch_open"
+    fn watch_next(watch: u64, timeout_ms: u32, mut out: [u8]) -> u64 = "dk_watch_next"
+    fn watch_close(watch: u64) = "dk_watch_close"
+
+    fn trash(path: [u8], mut err: [u8]) -> u64 = "dk_trash"
+    fn reveal(path: [u8]) = "dk_reveal"
+    fn open(path: [u8]) = "dk_open"
+    fn relaunch(path: [u8], admin: bool) -> bool = "dk_relaunch"
+    fn copy(text: [u8], host: u64) = "dk_copy"
+    fn pick_folder(host: u64, start: [u8]) = "dk_pick_folder"
+    fn attach(host: u64) = "dk_attach"
+    fn take_back() -> bool = "dk_take_back"
+    fn take_path(mut out: [u8]) -> u64 = "dk_take_path"
+    fn wake(host: u64) = "dk_wake"
+
+    fn run(args: [u8], mut out: [u8]) -> u64 = "dk_run"
+    fn spawn(args: [u8]) -> u64 = "dk_spawn"
+    fn spawn_poll(child: u64) -> i32 = "dk_spawn_poll"
+    fn swap_exe(fresh: [u8]) -> bool = "dk_swap_exe"
+    fn remove(path: [u8]) = "dk_remove"
+    fn sleep(ms: u32) = "dk_sleep"
+    fn exit(code: i32) = "dk_exit"
+}
+
+/// `Os.kind` values and the size of a listing record's head, as in `dk.h`.
+pub const MISSING: u32 = 0u32
+pub const DIR: u32 = 2u32
+pub const RECORD_HEAD: u64 = 19u64
+pub const VOL_DENIED: u64 = 1u64
+
+pub fn WINDOWS() -> bool { std.os.target_os() == 2u8 }
+pub fn MACOS() -> bool { std.os.target_os() == 1u8 }
+
+pub fn file_manager() -> str {
+    if WINDOWS() { "Explorer" } else if MACOS() { "Finder" } else { "File Manager" }
+}
+
+priv fn text(b: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(b.view_of()[0u64..n]) }
+
+pub fn home() -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(4096u64)
+    let n = Os.home(mut b)
+    text(b, n)
+}
+
+pub fn exe_path() -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(12288u64)
+    let n = Os.exe_path(mut b)
+    text(b, n)
+}
+
+/// `path` made absolute; unchanged when the system cannot tell.
+pub fn absolute(path: str) -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(12288u64)
+    let n = Os.absolute(path, mut b)
+    if n == 0u64 { path.clone() } else { text(b, n) }
+}
+
+/// "NTFS", "ReFS", "APFS", "ext4"...; empty when unknown.
+pub fn fs_name(path: str) -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(256u64)
+    let n = Os.fs_name(path, mut b)
+    text(b, n)
+}
+
+/// A folder dropped on the window or chosen in the dialog, if one arrived.
+pub fn take_path() -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(12288u64)
+    let n = Os.take_path(mut b)
+    text(b, n)
+}
+
+/// Moves to the trash; returns what went wrong, or nothing.
+pub fn trash(path: [u8]) -> str needs { Os } {
+    let b = std.Vec.zeroed_u8(512u64)
+    let n = Os.trash(path, mut b)
+    text(b, n)
+}
+
+pub fn volumes() -> Vec<str> needs { Os } {
+    let b = std.Vec.zeroed_u8(16384u64)
+    let n = Os.volumes(mut b)
+    let out: Vec<str> = []
+    for_each_path(b.view_of()[0u64..n]) { p => out.push(std.text.from_utf8_lossy(p)) }
+    out
+}
+
+/// Visits each entry of a NUL-separated list.
+pub fn for_each_path(list: [u8], visit: |[u8]| -> ()) {
+    let from: u64 = 0u64
+    for i in 0u64..list.len {
+        if list[i] == 0u8 {
+            if i > from { visit(list[from..i]) }
+            from = i + 1u64
+        }
+    }
+}
+
+/// NUL-separated arguments for `Os.run` and `Os.spawn`.
+pub fn args(list: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in list {
+        out.push_str(a)
+        out.push(0u8)
+    }
+    out
+}

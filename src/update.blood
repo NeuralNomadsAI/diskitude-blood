@@ -1,0 +1,120 @@
+/// Self-update from the latest GitHub release. Downloads go through the system's `curl` (part of
+/// Windows 10+, macOS and most Linux systems), which keeps a TLS stack out of the program.
+namespace diskitude.update
+
+pub const VERSION: str = "0.1.0"
+priv const LATEST: str = "https://api.github.com/repos/NeuralNomadsAI/diskitude-blood/releases/latest"
+
+pub struct Release { pub version: str, pub url: str, pub size: u64 }
+
+/// The release file for this system, and the first bytes it must have.
+priv fn asset() -> (str, [u8; 4]) {
+    if diskitude.os.WINDOWS() {
+        ("diskitude-blood.exe", [77u8, 90u8, 0u8, 0u8])
+    } else if diskitude.os.MACOS() {
+        ("diskitude-blood-macos-arm64", [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8])
+    } else {
+        ("diskitude-blood-linux-x86_64", [127u8, 69u8, 76u8, 70u8])
+    }
+}
+
+/// Looks for a newer release, then installs it if asked to. Runs beside the scans.
+pub fn work(core: diskitude.scan.Core) needs { diskitude.os.Os } {
+    let exe = diskitude.os.exe_path()
+    diskitude.os.Os.remove("$exe.old")
+    if check() is .Some(r) {
+        core.hub.with { mut h =>
+            h.update = .Available { version: r.version.clone() }
+            h.rev += 1u64
+        }
+        core.wake()
+        let _ = core.installs.recv() catch { std.sync.ChannelClosed {} => return }
+        let problem = install(core, r, exe)
+        core.hub.with { mut h =>
+            h.update = if problem.is_empty() { .Installed } else { .Available { version: r.version.clone() } }
+            if !problem.is_empty() { h.error = "Update to ${r.version} failed: $problem" }
+            h.rev += 1u64
+        }
+        core.wake()
+    }
+}
+
+/// `None` on any problem: a failed check must never bother anyone.
+priv fn check() -> Option<Release> needs { diskitude.os.Os } {
+    let out = std.Vec.zeroed_u8(1_048_576u64)
+    let n = diskitude.os.Os.run(diskitude.os.args([
+        "curl", "-fsSL", "--max-time", "15", "-A", "diskitude-blood/$VERSION",
+        "-H", "Accept: application/vnd.github+json", LATEST,
+    ]), mut out)
+    if n == 0u64 { return .None }
+    parse(out.view_of()[0u64..n], asset().0, VERSION) catch { std.json.Bad { .. } => .None }
+}
+
+/// The release described by GitHub's answer, if it is newer than `current` and has our file.
+pub fn parse(json: [u8], name: str, current: str) -> Option<Release> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(json)
+    let version = doc.field("tag_name")?.as_str()?.replace("v", "")
+    if !is_newer(version, current) { return .None }
+    let assets = doc.field("assets")?
+    while assets.next_elem()? is .Some(a) {
+        if a.field("name")?.as_str()? == name {
+            return .Some(Release { version, url: a.field("browser_download_url")?.as_str()?, size: a.field("size")?.as_u64()? })
+        }
+    }
+    .None
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let a = candidate.split(".")
+    let b = current.split(".")
+    for i in 0u64..std.num.max<u64>(a.len(), b.len()) {
+        let x = if i < a.len() { std.num.parse_u64(a[i]) ?? 0u64 } else { 0u64 }
+        let y = if i < b.len() { std.num.parse_u64(b[i]) ?? 0u64 } else { 0u64 }
+        if x != y { return x > y }
+    }
+    false
+}
+
+/// Downloads beside the program, checks, swaps. Returns what went wrong, or nothing.
+priv fn install(core: diskitude.scan.Core, r: Release, exe: str) -> str needs { diskitude.os.Os } {
+    let fresh = "$exe.new"
+    diskitude.os.Os.remove(fresh)
+    let child = diskitude.os.Os.spawn(diskitude.os.args([
+        "curl", "-fsSL", "--max-time", "600", "-A", "diskitude-blood/$VERSION", "-o", fresh.clone(), r.url.clone(),
+    ]))
+    if child == 0u64 { return "curl is missing" }
+    let code: i32 = -1i32
+    while code < 0i32 {
+        diskitude.os.Os.sleep(150u32)
+        code = diskitude.os.Os.spawn_poll(child)
+        // curl writes as it receives: the file's size is the progress.
+        let percent = std.num.min<u64>(diskitude.os.Os.size(fresh) * 100u64 / std.num.max<u64>(r.size, 1u64), 100u64)
+        core.hub.with { mut h =>
+            h.update = .Downloading { percent }
+            h.rev += 1u64
+        }
+        core.wake()
+    }
+    if code != 0i32 {
+        diskitude.os.Os.remove(fresh)
+        return "download interrupted"
+    }
+    if !is_complete(fresh, r.size) {
+        diskitude.os.Os.remove(fresh)
+        return "the downloaded file is incomplete"
+    }
+    if !diskitude.os.Os.swap_exe(fresh) { return "cannot replace the program where it is" }
+    ""
+}
+
+/// The right size, and starting like a program for this system.
+priv fn is_complete(path: str, size: u64) -> bool needs { diskitude.os.Os } {
+    if diskitude.os.Os.size(path) < size { return false }
+    let head = std.Vec.zeroed_u8(4u64)
+    if diskitude.os.Os.head(path, mut head) != 4u64 { return false }
+    let (_, magic) = asset()
+    for i in 0u64..4u64 {
+        if magic[i] != 0u8 && head[i] != magic[i] { return false }
+    }
+    true
+}

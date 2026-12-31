@@ -1,0 +1,430 @@
+/// Reads a whole NTFS volume from its Master File Table: one sequential read gives every name,
+/// parent and size, without asking Windows about each file. Needs administrator rights.
+namespace diskitude.mft
+
+/// Record number of the volume's root folder; records below 24 are NTFS's own files.
+pub const ROOT_RECORD: u64 = 5u64
+priv const FIRST_USER_RECORD: u64 = 24u64
+
+priv const VALID: u8 = 1u8
+priv const DIR: u8 = 2u8
+priv const LONG_NAME: u8 = 4u8
+
+priv const ATTR_LIST: u32 = 0x20u32
+priv const ATTR_NAME: u32 = 0x30u32
+priv const ATTR_DATA: u32 = 0x80u32
+priv const ATTR_END: u32 = 0xFFFF_FFFFu32
+/// A reference is a 48-bit record number and a 16-bit reuse count.
+priv const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+@derive(Copy)
+priv struct Entry {
+    size: u64 = 0u64
+    parent: u32 = 0xFFFF_FFFFu32
+    name_off: u32 = 0u32
+    name_len: u16 = 0u16
+    flags: u8 = 0u8
+}
+
+/// What the table said about each record, by record number.
+pub struct Table {
+    priv entries: Vec<Entry>
+    priv names: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Seen { pub files: u64 = 0u64, pub dirs: u64 = 0u64, pub bytes: u64 = 0u64 }
+
+pub fn Table.new(records: u64) -> Table {
+    Table { entries: Vec.filled(records, Entry {}), names: Vec.with_capacity(std.num.min<u64>(records * 20u64, 268_435_456u64)) }
+}
+
+priv fn name_of(t: Table, i: u64) -> [u8] {
+    let e = t.entries[i]
+    let from = e.name_off.to_u64()
+    t.names.view_of()[from..from + e.name_len.to_u64()]
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+
+/// The last two bytes of each 512-byte sector were swapped for a check value; puts them back.
+pub fn fixup(mut rec: [u8]) -> bool {
+    if rec.len < 8u64 { return false }
+    let table = u16_at(rec, 4u64)
+    let count = u16_at(rec, 6u64)
+    if count < 1u64 || table + count * 2u64 > rec.len || (count - 1u64) * 512u64 > rec.len { return false }
+    for i in 1u64..count {
+        let end = i * 512u64
+        if rec[end - 2u64] != rec[table] || rec[end - 1u64] != rec[table + 1u64] { return false }
+        rec[end - 2u64] = rec[table + i * 2u64]
+        rec[end - 1u64] = rec[table + i * 2u64 + 1u64]
+    }
+    true
+}
+
+priv fn is_record(rec: [u8]) -> bool {
+    rec.len >= 48u64 && rec[0u64] == 70u8 && rec[1u64] == 73u8 && rec[2u64] == 76u8 && rec[3u64] == 69u8
+}
+
+/// The attribute at `at`: its type and length, or `None` at the end or on damage.
+priv fn attribute(rec: [u8], at: u64) -> Option<(u32, u64)> {
+    if at + 24u64 > rec.len { return .None }
+    let kind = std.bytes.load_u32_le(rec, at)
+    let len = std.bytes.load_u32_le(rec, at + 4u64).to_u64()
+    if kind == ATTR_END || len < 24u64 || at + len > rec.len { return .None }
+    .Some((kind, len))
+}
+
+/// Learns from one raw record.
+pub fn Table.parse(mut t: Table, number: u64, mut rec: [u8]) -> Seen {
+    if !is_record(rec) || !fixup(mut rec) { return Seen {} }
+    let flags = u16_at(rec, 22u64)
+    if (flags & 1u64) == 0u64 { return Seen {} }  // deleted
+    let dir = (flags & 2u64) != 0u64
+    // A file with many attributes spills into extension records that name their base.
+    let base = std.bytes.load_u64_le(rec, 32u64) & RECORD_MASK
+    let id = if base == 0u64 { number } else { base }
+    if id >= 0xFFFF_FFFFu64 { return Seen {} }
+    while t.entries.len() <= id { t.entries.push(Entry {}) }
+    if base == 0u64 { t.entries[id].flags = t.entries[id].flags | VALID | (if dir { DIR } else { 0u8 }) }
+
+    let added: u64 = 0u64
+    let at = u16_at(rec, 20u64)
+    while attribute(rec, at) is .Some(a) {
+        let (kind, len) = a
+        let resident = rec[at + 8u64] == 0u8
+        if kind == ATTR_NAME && resident {
+            let body = at + u16_at(rec, at + 20u64)
+            if body + 66u64 <= at + len {
+                let end = body + 66u64 + rec[body + 64u64].to_u64() * 2u64
+                let short = rec[body + 65u64] == 2u8
+                let had = t.entries[id].flags & LONG_NAME
+                // The long name wins over the 8.3 one, and the first long name over other hard
+                // links, so a file counts once.
+                if end <= at + len && (t.entries[id].name_len == 0u16 || (had == 0u8 && !short)) {
+                    t.entries[id].parent = (std.bytes.load_u64_le(rec, body) & RECORD_MASK).to_u32()
+                    set_name(mut t, id, rec[body + 66u64..end])
+                    if !short { t.entries[id].flags = t.entries[id].flags | LONG_NAME }
+                }
+            }
+        } else if kind == ATTR_DATA && rec[at + 9u64] == 0u8 && (t.entries[id].flags & DIR) == 0u8 {
+            let size: u64 = 0u64
+            if resident {
+                size = std.bytes.load_u32_le(rec, at + 16u64).to_u64()
+            } else if len >= 56u64 && std.bytes.load_u64_le(rec, at + 16u64) == 0u64 {
+                size = std.bytes.load_u64_le(rec, at + 48u64)
+                // Compressed or sparse: what it really occupies.
+                if (u16_at(rec, at + 12u64) & 0x8001u64) != 0u64 && len >= 72u64 {
+                    size = std.num.min<u64>(size, std.bytes.load_u64_le(rec, at + 64u64))
+                }
+            }
+            if size > t.entries[id].size {
+                added = size - t.entries[id].size
+                t.entries[id].size = size
+            }
+        }
+        at += len
+    }
+    if base != 0u64 { return Seen { bytes: added } }
+    if dir { Seen { dirs: 1u64 } } else { Seen { files: 1u64, bytes: added } }
+}
+
+priv fn set_name(mut t: Table, id: u64, utf16: [u8]) {
+    let from = t.names.len()
+    let ascii = true
+    for i in 0u64..utf16.len / 2u64 {
+        let lo = utf16[i * 2u64]
+        if utf16[i * 2u64 + 1u64] != 0u8 || lo >= 128u8 {
+            ascii = false
+            break
+        }
+        t.names.push(lo)
+    }
+    if !ascii {
+        t.names.truncate(from)
+        let units: Vec<u16> = []
+        for i in 0u64..utf16.len / 2u64 { units.push(std.bytes.load_u16_le(utf16, i * 2u64)) }
+        t.names.push_str(std.utf16.utf16_to_utf8_lossy(units))
+    }
+    t.entries[id].name_off = from.to_u32()
+    t.entries[id].name_len = (t.names.len() - from).to_u16()
+}
+
+/// The record of the folder at `rel` below the volume's root.
+pub fn Table.resolve(t: Table, rel: [u8]) -> Option<u64> {
+    let cur = ROOT_RECORD
+    let (from, to) = diskitude.tree.component(rel, 0u64)
+    while to > from {
+        let found: Option<u64> = .None
+        for i in 0u64..t.entries.len() {
+            let e = t.entries[i]
+            if e.parent.to_u64() == cur && i != cur && e.flags & (VALID | DIR) == VALID | DIR
+                && diskitude.tree.same_name(name_of(t, i), rel[from..to]) {
+                found = .Some(i)
+                break
+            }
+        }
+        cur = found?? return .None
+        let (f, e) = diskitude.tree.component(rel, to)
+        from = f
+        to = e
+    }
+    .Some(cur)
+}
+
+/// Bytes below each folder, from the records read so far.
+priv fn folder_sizes(t: Table, upto: u64, root: u64) -> Vec<u64> {
+    let sum: Vec<u64> = Vec.filled(upto, 0u64)
+    for i in FIRST_USER_RECORD..upto {
+        let e = t.entries[i]
+        if (e.flags & (VALID | DIR)) != VALID || e.size == 0u64 { continue }
+        let cur = e.parent.to_u64()
+        // Bounded: a half-read table can hold loops.
+        for _depth in 0u64..64u64 {
+            if cur >= upto || (t.entries[cur].flags & VALID) == 0u8 { break }
+            sum[cur] = std.u64.saturating_add(sum[cur], e.size)
+            let up = t.entries[cur].parent.to_u64()
+            if cur == root || up == cur { break }
+            cur = up
+        }
+    }
+    sum
+}
+
+/// Marks in `Table.build`'s map from record to node.
+priv const UNSEEN: u32 = 0xFFFF_FFFFu32
+priv const OUTSIDE: u32 = 0xFFFF_FFFEu32
+
+/// The tree below record `root`, from records `0..upto`.
+///
+/// A `preview` keeps only what the chart can show, so it stays quick on a disk of millions of
+/// files; the bytes it leaves out still count in the folder that holds them.
+pub fn Table.build(t: Table, root: u64, upto: u64, path: str, preview: bool) -> Option<diskitude.tree.Tree> {
+    let n = std.num.min<u64>(upto, t.entries.len())
+    if root >= n || (t.entries[root].flags & VALID) == 0u8 { return .None }
+    let sums: Vec<u64> = if preview { folder_sizes(t, n, root) } else { [] }
+    if preview && sums[root] == 0u64 { return .None }
+    let least = if preview { std.num.max<u64>(sums[root] / 2500u64, 1u64) } else { 0u64 }
+
+    let out = diskitude.tree.Tree.new(path)
+    if preview { out.set_own(diskitude.tree.ROOT, sums[root]) }
+    let node_of: Vec<u32> = Vec.filled(n, UNSEEN)
+    node_of[root] = diskitude.tree.ROOT
+    let chain: Vec<u64> = []
+    for i in FIRST_USER_RECORD..n {
+        let e = t.entries[i]
+        if (e.flags & VALID) == 0u8 || node_of[i] != UNSEEN { continue }
+        if preview && (if (e.flags & DIR) != 0u8 { sums[i] } else { e.size }) < least { continue }
+        // Climb to the nearest folder already in the tree, then come back down adding the rest.
+        chain.clear()
+        let cur = i
+        while cur < n && node_of[cur] == UNSEEN && (t.entries[cur].flags & VALID) != 0u8 && chain.len() < 1024u64 {
+            chain.push(cur)
+            cur = t.entries[cur].parent.to_u64()
+        }
+        let above = if cur < n { node_of[cur] } else { OUTSIDE }
+        if above == UNSEEN { above = OUTSIDE }
+        let depth: u64 = if preview && above != OUTSIDE { out.ancestry(above).len() - 1u64 } else { 0u64 }
+        while !chain.is_empty() {
+            let c = chain[chain.len() - 1u64]
+            chain.truncate(chain.len() - 1u64)
+            if above != OUTSIDE && !(preview && depth >= diskitude.sunburst.MAX_RINGS) {
+                let ce = t.entries[c]
+                let dir = (ce.flags & DIR) != 0u8
+                let own = if !dir { ce.size } else if preview { sums[c] } else { 0u64 }
+                if preview {
+                    let left = out.node(above).own
+                    out.set_own(above, std.u64.saturating_sub(left, own))
+                }
+                above = out.add(above, name_of(t, c), dir, own)
+                depth += 1u64
+            } else {
+                above = OUTSIDE
+            }
+            node_of[c] = above
+        }
+    }
+    out.total()
+    .Some(move out)
+}
+
+/// `(first cluster, cluster count)` for each piece of a file, from its packed description.
+pub fn data_runs(b: [u8]) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    let at: u64 = 0u64
+    let cluster: i64 = 0i64
+    while at < b.len && b[at] != 0u8 {
+        let len_size = (b[at] & 15u8).to_u64()
+        let off_size = (b[at] >> 4u8).to_u64()
+        at += 1u64
+        if len_size == 0u64 || len_size > 8u64 || off_size > 8u64 || at + len_size + off_size > b.len { break }
+        let len = packed(b, at, len_size)
+        at += len_size
+        if off_size > 0u64 {
+            // Signed, and relative to the previous piece.
+            let shift = (64u64 - off_size * 8u64).to_i64()
+            cluster += (packed(b, at, off_size) << shift.to_u64()).to_i64() >> shift
+            if cluster >= 0i64 && len > 0u64 { runs.push((cluster.to_u64(), len)) }
+        }
+        at += off_size
+    }
+    runs
+}
+
+priv fn packed(b: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..size { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// The pieces of `$MFT` described by one of its own records, with the position of the first.
+priv fn table_runs(rec: [u8], mut out: Vec<(u64, Vec<(u64, u64)>)>) {
+    if !is_record(rec) { return }
+    let at = u16_at(rec, 20u64)
+    while attribute(rec, at) is .Some(a) {
+        let (kind, len) = a
+        if kind == ATTR_DATA && rec[at + 8u64] != 0u8 && rec[at + 9u64] == 0u8 && len >= 40u64 {
+            let runs = u16_at(rec, at + 32u64)
+            if runs < len { out.push((std.bytes.load_u64_le(rec, at + 16u64), data_runs(rec[at + runs..at + len]))) }
+        }
+        at += len
+    }
+}
+
+/// Other records that continue `$MFT`'s own description, when it is very fragmented.
+priv fn continuation_records(rec: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !is_record(rec) { return out }
+    let at = u16_at(rec, 20u64)
+    while attribute(rec, at) is .Some(a) {
+        let (kind, len) = a
+        if kind == ATTR_LIST && rec[at + 8u64] == 0u8 {
+            let e = at + u16_at(rec, at + 20u64)
+            while e + 26u64 <= at + len {
+                let size = u16_at(rec, e + 4u64)
+                if size < 26u64 { break }
+                let number = std.bytes.load_u64_le(rec, e + 16u64) & RECORD_MASK
+                if std.bytes.load_u32_le(rec, e) == ATTR_DATA && number != 0u64 && !out.contains(number) {
+                    out.push(number)
+                }
+                e += size
+            }
+        }
+        at += len
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Done
+    Cancelled
+    /// Administrator rights are missing.
+    Denied
+    /// Not a local NTFS drive, or it would not read: list the folders instead.
+    Failed
+}
+
+/// Where the table lies on the volume, in reading order, as byte ranges.
+priv fn extents(vol: u64, cluster: u64, record: u64) -> Vec<(u64, u64)> needs { diskitude.os.Os } {
+    let rec = std.Vec.zeroed_u8(record)
+    let runs: Vec<(u64, Vec<(u64, u64)>)> = []
+    if diskitude.os.Os.vol_record(vol, 0u64, mut rec) > 0u64 {
+        table_runs(rec, mut runs)
+        for number in continuation_records(rec) {
+            let more = std.Vec.zeroed_u8(record)
+            if diskitude.os.Os.vol_record(vol, number, mut more) > 0u64 { table_runs(more, mut runs) }
+        }
+    }
+    runs.sort_by({ (x: (u64, Vec<(u64, u64)>), y: (u64, Vec<(u64, u64)>)) -> Ordering => x.0.cmp(y.0) })
+    let out: Vec<(u64, u64)> = []
+    for r in runs {
+        for piece in r.1 { out.push((piece.0 * cluster, piece.1 * cluster)) }
+    }
+    if out.is_empty() {
+        out.push((diskitude.os.Os.vol_info(vol, 3u32) * cluster, diskitude.os.Os.vol_info(vol, 2u32)))
+    }
+    out
+}
+
+/// Scans `root` ("C:\" or a folder on it) into the hub's tree.
+pub fn scan(core: diskitude.scan.Core, gen: u64, root: str) -> Outcome needs { diskitude.os.Os } {
+    let path = std.bytes.of_str(root)
+    if path.len() < 2u64 || path[1u64] != 58u8 { return .Failed }
+    let vol = diskitude.os.Os.vol_open((path[0u64] & 0xDFu8).to_u32())
+    if vol == diskitude.os.VOL_DENIED { return .Denied }
+    if vol == 0u64 { return .Failed }
+    let result = read_table(core, gen, vol, root, path.view_of()[2u64..path.len()])
+    diskitude.os.Os.vol_close(vol)
+    result
+}
+
+priv fn adopt(mut h: diskitude.scan.Hub, mut tree: Option<diskitude.tree.Tree>) {
+    let taken = std.mem.replace(mut tree, .None)
+    if move taken is .Some(t) { h.tree.replace(move t) }
+}
+
+priv fn read_table(core: diskitude.scan.Core, gen: u64, vol: u64, root: str, rel: [u8]) -> Outcome needs { diskitude.os.Os } {
+    let cluster = diskitude.os.Os.vol_info(vol, 0u32)
+    let record = diskitude.os.Os.vol_info(vol, 1u32)
+    if cluster == 0u64 || record < 512u64 { return .Failed }
+    let total = diskitude.os.Os.vol_info(vol, 2u32) / record
+    if total == 0u64 { return .Failed }
+
+    let t = Table.new(total)
+    // Raw volumes are read in whole sectors, and records must not straddle two reads.
+    let unit = std.num.max<u64>(cluster, record)
+    let buf = std.Vec.zeroed_u8(8_388_608u64 / unit * unit)
+    let top: Option<u64> = if diskitude.tree.component(rel, 0u64).1 == 0u64 || rel.len <= 1u64 { .Some(ROOT_RECORD) } else { .None }
+    let number: u64 = 0u64
+    let last_preview = std.perf.now_ns()
+    core.report(gen) { mut h => h.current = "Reading the NTFS file table" }
+
+    for piece in extents(vol, cluster, record) {
+        let (offset, left) = piece
+        while left > 0u64 && number < total {
+            if !core.is_live(gen) { return .Cancelled }
+            let want = std.num.min<u64>(left, buf.len())
+            let got = diskitude.os.Os.vol_read(vol, offset, mut buf.items.slice_mut(0u64, want))
+            if got < record { return .Failed }
+            offset += got
+            left -= got
+            let seen = Seen {}
+            let at: u64 = 0u64
+            while at + record <= got && number < total {
+                let s = t.parse(number, mut buf.items.slice_mut(at, at + record))
+                seen.files += s.files
+                seen.dirs += s.dirs
+                seen.bytes += s.bytes
+                number += 1u64
+                at += record
+            }
+            // Clusters smaller than a record can cut one in two; the next read starts with it.
+            if at < got {
+                offset -= got - at
+                left += got - at
+                if left < record { return .Failed }
+            }
+            let now = std.perf.now_ns()
+            let preview: Option<diskitude.tree.Tree> = .None
+            if now - last_preview >= 200_000_000u64 {
+                if top is .None { top = t.resolve(rel) }
+                if top is .Some(r) { preview = t.build(r, number, root, true) }
+                last_preview = std.perf.now_ns()
+            }
+            core.report(gen) { mut h =>
+                h.files += seen.files
+                h.bytes += seen.bytes
+                h.permille = std.num.clamp<u64>(number * 1000u64 / total, 1u64, 999u64)
+                adopt(mut h, mut preview)
+            }
+        }
+    }
+    if !core.is_live(gen) { return .Cancelled }
+    if top is .None { top = t.resolve(rel) }
+    let .Some(r) = top else { return .Failed }
+    let .Some(tree) = t.build(r, number, root, false) else { return .Failed }
+    let done: Option<diskitude.tree.Tree> = .Some(move tree)
+    core.report(gen) { mut h => adopt(mut h, mut done) }
+    .Done
+}

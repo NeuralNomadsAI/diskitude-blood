@@ -1,0 +1,189 @@
+/// What must not break silently: byte totals, reading NTFS, versions, and following live changes.
+namespace diskitude.tests
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn sep() -> str { if diskitude.os.WINDOWS() { "\\" } else { "/" } }
+
+test "sizes, counts and shares read well" {
+    assert diskitude.fmt.bytes_in(0u64, 1024.0) == "0 B"
+    assert diskitude.fmt.bytes_in(1536u64, 1024.0) == "1.5 KB"
+    assert diskitude.fmt.bytes_in(420_000_000u64, 1000.0) == "420 MB"
+    assert diskitude.fmt.count(999u64) == "999"
+    assert diskitude.fmt.count(1_234_567u64) == "1\u{2009}234\u{2009}567"
+    assert diskitude.fmt.percent(1u64, 2u64) == "50%"
+    assert diskitude.fmt.percent(1u64, 100_000u64) == "<0.1%"
+    assert diskitude.fmt.ellipsize("abcdefghij", 5u64) == "ab…ij"
+}
+
+test "live changes keep every folder's total right" {
+    let t = diskitude.tree.Tree.new("root")
+    let docs = t.add(diskitude.tree.ROOT, b("docs"), true, 0u64)
+    let _ = t.add(docs, b("a.txt"), false, 100u64)
+    let _ = t.add(diskitude.tree.ROOT, b("b.bin"), false, 50u64)
+    t.total()
+    assert t.node(diskitude.tree.ROOT).size == 150u64 && t.node(diskitude.tree.ROOT).files == 2u32
+
+    let a = b("docs${sep()}a.txt")
+    assert t.upsert(a, false, 300u64) == diskitude.tree.Change.Updated
+    assert t.upsert(a, false, 300u64) == diskitude.tree.Change.None
+    assert t.node(docs).size == 300u64 && t.node(diskitude.tree.ROOT).size == 350u64
+    assert t.upsert(b("docs${sep()}new.txt"), false, 7u64) == diskitude.tree.Change.Updated
+    assert t.node(diskitude.tree.ROOT).size == 357u64 && t.node(diskitude.tree.ROOT).files == 3u32
+    assert t.upsert(b("fresh${sep()}deep${sep()}x"), false, 9u64) is .NewDir { .. }
+
+    t.remove(docs)
+    assert !t.is_valid(docs) && t.find(a) == diskitude.tree.NONE
+    assert t.node(diskitude.tree.ROOT).size == 50u64 && t.node(diskitude.tree.ROOT).files == 1u32
+}
+
+test "a folder keeps its path when the tree is replaced" {
+    let t = diskitude.tree.Tree.new("root")
+    let _ = t.add(t.add(diskitude.tree.ROOT, b("one"), true, 0u64), b("two"), true, 0u64)
+    let rel = t.rel(2u32)
+    let next = diskitude.tree.Tree.new("root")
+    let _ = next.add(diskitude.tree.ROOT, b("other"), false, 1u64)
+    let _ = next.add(next.add(diskitude.tree.ROOT, b("one"), true, 0u64), b("two"), true, 0u64)
+    let epoch = t.epoch
+    t.replace(move next)
+    assert t.epoch == epoch + 1u64 && t.find(rel) == 3u32
+}
+
+test "pointing at a sector finds it" {
+    let t = diskitude.tree.Tree.new("root")
+    let big = t.add(diskitude.tree.ROOT, b("big"), true, 0u64)
+    let inner = t.add(big, b("inner"), false, 750u64)
+    let small = t.add(diskitude.tree.ROOT, b("small"), false, 250u64)
+    t.total()
+    let l = diskitude.sunburst.Layout.compute(t, diskitude.tree.ROOT)
+    let g = diskitude.sunburst.Geometry.new(800.0, 600.0, l.rings.len())
+    let (r0, r1) = g.radii(0.0)
+    let r = (r0 + r1) * 0.5
+    // The biggest starts at twelve o'clock and goes clockwise, over three quarters.
+    assert diskitude.sunburst.hit(g, l, g.cx + r, g.cy) == .Sector { item: .Node { id: big } }
+    assert diskitude.sunburst.hit(g, l, g.cx - r * 0.7, g.cy - r * 0.7) == .Sector { item: .Node { id: small } }
+    let (o0, o1) = g.radii(1.0)
+    assert diskitude.sunburst.hit(g, l, g.cx + (o0 + o1) * 0.5, g.cy) == .Sector { item: .Node { id: inner } }
+    assert diskitude.sunburst.hit(g, l, g.cx, g.cy) == .Center
+    assert diskitude.sunburst.hit(g, l, 1.0, 1.0) == .None
+}
+
+// ---------------------------------------------------------------- NTFS
+
+priv fn padded(mut out: Vec<u8>, to: u64) { while out.len() < to { out.push(0u8) } }
+
+/// A raw 1024-byte MFT record holding `attributes`, protected by sector check values.
+priv fn record(flags: u16, base: u64, attributes: Vec<u8>) -> Vec<u8> {
+    let r = b("FILE")
+    padded(mut r, 56u64)
+    r.put_u16_le(4u64, 48u16)
+    r.put_u16_le(6u64, 3u16)
+    r.put_u16_le(20u64, 56u16)
+    r.put_u16_le(22u64, flags)
+    r.put_u64_le(32u64, base)
+    r.push_bytes(attributes)
+    r.push_u32_le(0xFFFF_FFFFu32)
+    padded(mut r, 1024u64)
+    r.put_u16_le(48u64, 0xABCDu16)
+    r.put_u16_le(510u64, 0xABCDu16)
+    r.put_u16_le(1022u64, 0xABCDu16)
+    r
+}
+
+priv fn name_attr(parent: u64, name: str, dos: bool) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(name)
+    let a: Vec<u8> = []
+    a.push_u32_le(0x30u32)
+    a.push_u32_le(((24u64 + 66u64 + units.len() * 2u64 + 7u64) / 8u64 * 8u64).to_u32())
+    padded(mut a, 24u64)
+    a.put_u16_le(20u64, 24u16)
+    a.push_u64_le(parent | (3u64 << 48u64))
+    padded(mut a, 24u64 + 64u64)
+    a.push(units.len().to_u8())
+    a.push(if dos { 2u8 } else { 1u8 })
+    for u in units { a.push_u16_le(u) }
+    padded(mut a, (a.len() + 7u64) / 8u64 * 8u64)
+    a
+}
+
+/// A non-resident `$DATA`; `allocated` below `size` describes a compressed or sparse file.
+priv fn data_attr(size: u64, allocated: u64) -> Vec<u8> {
+    let a: Vec<u8> = []
+    a.push_u32_le(0x80u32)
+    a.push_u32_le(80u32)
+    padded(mut a, 80u64)
+    a[8u64] = 1u8
+    if allocated < size { a.put_u16_le(12u64, 1u16) }
+    a.put_u64_le(48u64, size)
+    a.put_u64_le(64u64, allocated)
+    a
+}
+
+priv fn join(x: Vec<u8>, y: Vec<u8>) -> Vec<u8> {
+    let out = x.clone()
+    out.push_bytes(y)
+    out
+}
+
+priv fn feed(mut t: diskitude.mft.Table, number: u64, move rec: Vec<u8>) -> diskitude.mft.Seen {
+    let n = rec.len()
+    t.parse(number, mut rec.items.slice_mut(0u64, n))
+}
+
+test "an NTFS table becomes the right tree" {
+    let t = diskitude.mft.Table.new(40u64)
+    let _ = feed(mut t, 5u64, record(3u16, 0u64, name_attr(5u64, ".", false)))
+    let _ = feed(mut t, 30u64, record(3u16, 0u64, name_attr(5u64, "Users", false)))
+    // The short name comes first in the record, and must lose.
+    let names = join(name_attr(30u64, "LONGNA~1.TXT", true), name_attr(30u64, "Longue été.txt", false))
+    let seen = feed(mut t, 31u64, record(1u16, 0u64, join(names, data_attr(5000u64, 8192u64))))
+    assert seen == diskitude.mft.Seen { files: 1u64, bytes: 5000u64 }
+    let _ = feed(mut t, 32u64, record(1u16, 0u64, join(name_attr(5u64, "sparse.vhd", false), data_attr(1_000_000u64, 4096u64))))
+    // The size of a very fragmented file can sit in an extension record.
+    let _ = feed(mut t, 33u64, record(1u16, 0u64, name_attr(5u64, "split.db", false)))
+    let _ = feed(mut t, 34u64, record(1u16, 33u64, data_attr(700u64, 4096u64)))
+    // Deleted.
+    let _ = feed(mut t, 35u64, record(0u16, 0u64, join(name_attr(5u64, "gone", false), data_attr(9u64, 4096u64))))
+
+    let .Some(tree) = t.build(5u64, 40u64, "C:\\", false) else { assert false; return }
+    let root = tree.node(diskitude.tree.ROOT)
+    assert root.size == 5000u64 + 4096u64 + 700u64 && root.files == 3u32
+    let users = tree.child(diskitude.tree.ROOT, b("Users"))
+    assert tree.node(users).size == 5000u64 && tree.label(tree.node(users).first) == "Longue été.txt"
+    assert tree.child(diskitude.tree.ROOT, b("gone")) == diskitude.tree.NONE
+
+    // A folder on the volume, then an early preview: totals still agree.
+    assert t.resolve(b("${sep()}Users")) is .Some(30u64)
+    let .Some(sub) = t.build(30u64, 40u64, "C:\\Users", false) else { assert false; return }
+    assert sub.node(diskitude.tree.ROOT).size == 5000u64
+    let .Some(early) = t.build(5u64, 40u64, "C:\\", true) else { assert false; return }
+    assert early.node(diskitude.tree.ROOT).size == root.size
+}
+
+test "a damaged NTFS record is ignored" {
+    let t = diskitude.mft.Table.new(40u64)
+    let bad = record(1u16, 0u64, join(name_attr(5u64, "x", false), data_attr(9u64, 4096u64)))
+    bad[511u64] = 0u8
+    assert feed(mut t, 31u64, move bad) == diskitude.mft.Seen {}
+}
+
+test "NTFS data runs decode, with negative jumps" {
+    let runs = diskitude.mft.data_runs([0x21u8, 0x10u8, 0x00u8, 0x01u8, 0x11u8, 0x08u8, 0xF0u8, 0x01u8, 0x04u8, 0x00u8])
+    // The third run has no position: a hole.
+    assert runs.len() == 2u64
+    assert runs[0u64].0 == 256u64 && runs[0u64].1 == 16u64
+    assert runs[1u64].0 == 240u64 && runs[1u64].1 == 8u64
+}
+
+// ---------------------------------------------------------------- update
+
+test "only a newer release with our file is offered" {
+    assert diskitude.update.is_newer("0.10.0", "0.9.9") && !diskitude.update.is_newer("0.4.0", "0.4.0")
+    assert !diskitude.update.is_newer("0.3.9", "0.4.0") && diskitude.update.is_newer("1.0", "0.9.9")
+    let json = "{\"tag_name\":\"v0.3.0\",\"assets\":[{\"name\":\"SUMS\",\"size\":1,\"browser_download_url\":\"https://x/s\"},{\"browser_download_url\":\"https://x/e\",\"name\":\"app\",\"size\":42}]}"
+    let got = diskitude.update.parse(json, "app", "0.2.0") catch { std.json.Bad { .. } => .None }
+    let .Some(r) = got else { assert false; return }
+    assert r.version == "0.3.0" && r.url == "https://x/e" && r.size == 42u64
+    let none = diskitude.update.parse(json, "app", "0.3.0") catch { std.json.Bad { .. } => .None }
+    assert none is .None
+}

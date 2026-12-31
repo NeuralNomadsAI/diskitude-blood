@@ -1,0 +1,57 @@
+/// A dark background, and pastel sectors colored by size along the rainbow.
+namespace diskitude.palette
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn bg() -> ui.Color { hex(0x1F2026u32) }
+pub fn panel() -> ui.Color { hex(0x272931u32) }
+pub fn panel_hover() -> ui.Color { hex(0x323540u32) }
+pub fn border() -> ui.Color { hex(0x363945u32) }
+pub fn small() -> ui.Color { hex(0x555761u32) }
+pub fn text() -> ui.Color { hex(0xECEDF2u32) }
+pub fn weak() -> ui.Color { hex(0x9A9CA8u32) }
+pub fn accent() -> ui.Color { hex(0x7CA7FFu32) }
+pub fn on_accent() -> ui.Color { hex(0x10131Cu32) }
+pub fn live() -> ui.Color { hex(0x4AD98Bu32) }
+pub fn warning() -> ui.Color { hex(0xF0A06Au32) }
+pub fn danger() -> ui.Color { hex(0xE05A5Au32) }
+pub fn white() -> ui.Color { hex(0xFFFFFFu32) }
+
+/// Share of the view that is pure red; anything bigger stays red.
+pub const SHARE_RED: f32 = 0.30
+/// Share that is pure violet; anything smaller stays violet.
+pub const SHARE_VIOLET: f32 = 0.001
+
+/// 0 = red (big), 1 = violet (small). Logarithmic: sizes on a disk span many orders of magnitude.
+pub fn rainbow(share: f32) -> f32 {
+    let hi = std.f32.log10(SHARE_RED)
+    let lo = std.f32.log10(SHARE_VIOLET)
+    std.f32.clamp((hi - std.f32.log10(std.f32.max(share, 0.000000000001))) / (hi - lo), 0.0, 1.0)
+}
+
+/// The color of an item holding `share` of the view. Deeper rings are paler, files more muted.
+pub fn sector(share: f32, ring: f32, dir: bool) -> ui.Color {
+    let sat = std.f32.max(0.52 - 0.045 * ring, 0.18)
+    if dir { hsv(rainbow(share) * 270.0, sat, 0.96) } else { hsv(rainbow(share) * 270.0, sat * 0.8, 0.89) }
+}
+
+/// `h` in degrees, below 360.
+pub fn hsv(h: f32, s: f32, v: f32) -> ui.Color {
+    let sixth = h / 60.0
+    let c = v * s
+    let x = c * (1.0 - std.f32.abs(std.f32.rem_euclid(sixth, 2.0) - 1.0))
+    let m = v - c
+    let (r, g, b): (f32, f32, f32) = match sixth.to_u32() {
+        0u32 => (c, x, 0.0)
+        1u32 => (x, c, 0.0)
+        2u32 => (0.0, c, x)
+        3u32 => (0.0, x, c)
+        4u32 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    ui.Color.srgb(channel(r + m), channel(g + m), channel(b + m), 1.0)
+}
+
+priv fn channel(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+pub fn hovered(c: ui.Color) -> ui.Color { ui.Color.mix_srgb(c, white(), 0.32) }
