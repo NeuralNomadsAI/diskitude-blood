@@ -3,7 +3,7 @@ Package {
     name: "diskitude"
     version: "0.1.0"
     entry: "diskitude.main"
-    caps: [.Env, .Scheduler]
+    caps: [.Env, .Scheduler, .Stdio]
     windows: Windows {
         icon: "icon.ico"
         product: "diskitude-blood"

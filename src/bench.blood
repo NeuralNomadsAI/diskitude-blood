@@ -1,0 +1,28 @@
+/// Times one scan without a window: `blood build diskitude.bench.main -o bench`, `bench FOLDER`.
+namespace diskitude.bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, diskitude.os.Os, std.tasks.PoolTasks } {
+        let core = diskitude.scan.Core.new()
+        let root = std.sys.Env.arg(0u64) ?? "."
+        diskitude.scan.start(core, root)
+        let begin = std.perf.now_ns()
+        scope {
+            let job = fork { diskitude.scan.work(core) }
+            let scanning = true
+            while scanning {
+                diskitude.os.Os.sleep(1000u32)
+                let line = core.hub.with { mut h =>
+                    scanning = h.scanning
+                    "${(std.perf.now_ns() - begin) / 1_000_000u64} ms: ${h.files} files, ${h.tree.len()} nodes, ${h.bytes} bytes, ${h.permille} permille, ${h.method} ${h.elapsed_ms} ms ${h.error} ${h.current}"
+                }
+                std.sys.Stdio.eprintln(line)
+            }
+            diskitude.scan.stop(core)
+            core.shut()
+            let _ = std.tasks.Task.join(move job)
+        }
+        core.release()
+    }
+    0u8
+}

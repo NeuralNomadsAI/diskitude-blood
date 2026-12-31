@@ -193,7 +193,7 @@ pub fn run(core: Core, job: Job) needs { diskitude.os.Os, std.tasks.Tasks } {
 
 // ---------------------------------------------------------------- listing folders in parallel
 
-/// Lists `start` and everything below it with one worker per processor.
+/// Lists `start` and everything below it.
 pub fn walk(core: Core, gen: u64, start: u32) needs { diskitude.os.Os, std.tasks.Tasks } {
     let top = core.hub.with { mut h => h.tree.path(start) }
     let dev = diskitude.os.Os.root_dev(top)
@@ -201,7 +201,9 @@ pub fn walk(core: Core, gen: u64, start: u32) needs { diskitude.os.Os, std.tasks
     // Folders queued or being listed; the worker that brings it to zero closes the queue.
     let left = std.sync.Atomic.new(1u64)
     let _ = queue.try_send(start)
-    let workers = std.num.clamp<u64>(std.tasks.Tasks.width(), 4u64, 16u64)
+    // Windows serves one directory at a time per volume for much of the work: measured on ReFS,
+    // 6 workers list 30% more files per second than 16.
+    let workers = std.num.clamp<u64>(std.tasks.Tasks.width(), 2u64, if diskitude.os.WINDOWS() { 6u64 } else { 16u64 })
     std.tasks.for_n_unordered(workers, workers, { _i =>
         let buf = std.Vec.zeroed_u8(131_072u64)
         loop {
