@@ -253,6 +253,20 @@ pub fn Tree.remove(mut t: Tree, id: u32) {
     t.version += 1u64
 }
 
+/// Forgets what folder `id` holds, before listing it again.
+pub fn Tree.empty(mut t: Tree, id: u32) {
+    let n = t.nodes[id.to_u64()]
+    let c = n.first
+    while c != NONE {
+        let i = c.to_u64()
+        t.nodes[i].flags = t.nodes[i].flags | GONE
+        c = t.nodes[i].next
+    }
+    t.nodes[id.to_u64()].first = NONE
+    debit(mut t, id, n.size - n.own, n.files)
+    t.version += 1u64
+}
+
 /// The full path of `id`, as the bytes the system uses.
 pub fn Tree.path(t: Tree, id: u32) -> Vec<u8> {
     let out: Vec<u8> = []

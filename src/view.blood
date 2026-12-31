@@ -291,6 +291,8 @@ priv fn menu(a: diskitude.app.App, m: diskitude.app.Menu, mut v: ui.View<diskitu
     let y = std.f32.max(std.f32.min(m.y, vp.h - height - 8.0), 8.0)
     let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
     v.stack("menu-back", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y }, style: back }) { mut v =>
+        // Keys declared below an open menu stay silent.
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
         v.on_click(.CloseMenu)
         v.on_right_click(.CloseMenu)
         let style = v.style(ui.Style {

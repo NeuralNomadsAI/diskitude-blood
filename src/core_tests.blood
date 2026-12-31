@@ -32,6 +32,12 @@ test "live changes keep every folder's total right" {
     assert t.node(diskitude.tree.ROOT).size == 357u64 && t.node(diskitude.tree.ROOT).files == 3u32
     assert t.upsert(b("fresh${sep()}deep${sep()}x"), false, 9u64) is .NewDir { .. }
 
+    // Listing a folder again starts from nothing.
+    t.empty(docs)
+    assert t.node(docs).size == 0u64 && t.node(docs).files == 0u32 && !t.is_valid(t.find(a))
+    assert t.upsert(a, false, 40u64) == diskitude.tree.Change.Updated
+    assert t.node(diskitude.tree.ROOT).size == 90u64 && t.node(diskitude.tree.ROOT).files == 2u32
+
     t.remove(docs)
     assert !t.is_valid(docs) && t.find(a) == diskitude.tree.NONE
     assert t.node(diskitude.tree.ROOT).size == 50u64 && t.node(diskitude.tree.ROOT).files == 1u32

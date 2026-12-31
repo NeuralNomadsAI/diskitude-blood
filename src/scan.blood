@@ -314,7 +314,17 @@ priv fn follow(core: Core, job: Job, watch: u64) needs { diskitude.os.Os, std.ta
                 }
             }
         }
-        for id in fresh { walk(core, job.gen, id) }
+        for id in fresh {
+            // A burst can report a folder and what it holds: list the topmost only, from scratch.
+            let top = core.hub.with { mut h =>
+                let t = h.tree
+                let ok = core.is_live(job.gen) && t.is_valid(id)
+                for other in fresh { if other != id && ok && t.is_within(id, other) { ok = false } }
+                if ok { h.tree.empty(id) }
+                ok
+            }
+            if top { walk(core, job.gen, id) }
+        }
         core.wake()
         // Let a burst of writes gather into one update.
         diskitude.os.Os.sleep(80u32)
